@@ -1,0 +1,7 @@
+*.nest binary
+*.ico binary
+*.png binary
+*.dxf -text
+references/plate-z/** -text
+*.cmd text eol=crlf
+web/** text eol=lf

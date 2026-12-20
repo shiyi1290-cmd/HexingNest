@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#132a38">
+  <title>合形排样 · HexingNest — 二维排样优化工作室</title>
+  <link rel="icon" type="image/svg+xml" href="./brand.svg">
+  <link rel="stylesheet" href="./base.css">
+  <link rel="stylesheet" href="./studio.css">
+  <link rel="stylesheet" href="./pages.css">
+</head>
+<body>
+  <div id="boot" class="boot">
+    <div class="boot-card">
+      <img src="./brand.svg" alt="" width="48" height="48">
+      <div class="boot-title">
+        <strong>合形排样 · HexingNest</strong>
+        <span>2D CAD 精密排样优化工作室</span>
+      </div>
+      <div class="boot-bar"><i class="boot-bar-fill"></i></div>
+      <span id="boot-status" role="status">正在连接本机排样引擎…</span>
+      <noscript>请启用浏览器 JavaScript 以运行合形排样工作室。</noscript>
+    </div>
+  </div>
+  <div id="shell" hidden>
+    <header id="topbar" class="topbar" role="banner"></header>
+    <div id="connection-warning" class="conn-banner" role="alert" hidden></div>
+    <main id="main" class="main" tabindex="-1"></main>
+  </div>
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
