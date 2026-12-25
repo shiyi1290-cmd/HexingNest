@@ -1,56 +1,20 @@
-"""Single-consumer queue for the original main.py --compute worker."""
+"""Single-consumer queue and job state transitions."""
 
 from collections import OrderedDict
-from dataclasses import asdict
-import json
 import logging
-import os
 import shutil
-import signal
-import subprocess
-import sys
+from subprocess import TimeoutExpired
 from threading import Condition, Thread
 
-import psutil
+from nesting.storage import dumps
 
-from nesting.solver import check_locks
-from nesting.storage import dumps, plan_from, project_data
-from nesting.validation import validate
-
-from .geometry_api import check_input, layout, material_cost
-from .settings import ROOT
+from .compute_worker import (load_compute_result, prepare_compute_input, prepare_submission,
+                             read_progress_sample, spawn_compute_process, stop_process_tree)
+from .geometry_api import layout, material_cost
 from .store import new_id, now
 
 log = logging.getLogger(__name__)
-
-
-def _stop(proc):
-    """Windows venv executables may be launchers, not the compute process itself."""
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            children = psutil.Process(proc.pid).children(recursive=True)
-        except psutil.NoSuchProcess:
-            children = []
-        proc.terminate()
-        # Terminating the interpreter closes nesting.worker's kill-on-close job.
-        for child in children:
-            try:
-                child.kill()
-            except psutil.NoSuchProcess:
-                pass
-        psutil.wait_procs(children, timeout=2)
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+_stop = stop_process_tree
 
 
 class Runner:
@@ -60,6 +24,7 @@ class Runner:
         self.condition = Condition(store.lock)
         self.pending = OrderedDict()
         self.active = None
+        self.active_item = None
         self.process = None
         self.closing = False
         self.thread = Thread(target=self._dispatch, name="hexing-solver", daemon=True)
@@ -75,26 +40,9 @@ class Runner:
             if self.closing:
                 raise ValueError("服务正在关闭。")
             _, project, active, locks = self.store.document(pid)
-            if not project.parts:
-                raise ValueError("请先添加零件。")
-            if free_angle_step not in (None, 15, 30, 45):
-                raise ValueError("自由角度步长应为 15°、30° 或 45°。")
-            changed = False
-            if allow_hole_nesting is not None and project.allow_hole_nesting != allow_hole_nesting:
-                project.allow_hole_nesting = allow_hole_nesting
-                changed = True
-            if free_angle_step:
-                for part in project.parts:
-                    if not part.asset and set(part.angles) == {0, 90, 180, 270}:
-                        part.angles = tuple(range(0, 360, free_angle_step))
-                        changed = True
-            if changed:
-                project.revision += 1
-                check_input(project)
-            fixed = [p for p in active.placements if (p.uid, p.copy) in locks] if (
-                active and locks and use_locks) else []
-            if fixed:
-                check_locks(project, fixed)
+            changed, fixed = prepare_submission(
+                project, active, locks, use_locks=use_locks,
+                allow_hole_nesting=allow_hole_nesting, free_angle_step=free_angle_step)
             jid = new_id()
             options = dict(use_locks=use_locks, allow_hole_nesting=project.allow_hole_nesting,
                            free_angle_step=free_angle_step, fixed_count=len(fixed))
@@ -102,13 +50,14 @@ class Runner:
                 if changed:
                     self.store.save(pid, project)
                     self.store.audit("project.constraints", pid, dumps(options))
+                base_manual_version = self.store.manual_version(pid)
                 self.store.db.execute(
                     "INSERT INTO jobs(id,project_id,revision,label,status,options,count,created_at)"
                     " VALUES(?,?,?,?,'queued',?,?,?)",
                     (jid, pid, project.revision, label or "自动排样", dumps(options),
                      project.count, now()))
                 self.store.audit("job.queued", jid, pid)
-            self.pending[jid] = (project, fixed)
+            self.pending[jid] = (pid, project, fixed, base_manual_version)
             job = self.store.job(jid)
             if changed:
                 self.signal(dict(kind="project_updated", project_id=pid))
@@ -136,7 +85,7 @@ class Runner:
             self.condition.notify_all()
         self.thread.join()
 
-    def _finish(self, jid, status, *, error=None, plan_id=None):
+    def _finish(self, jid, status, *, error=None, plan_id=None, activated=False):
         with self.store.write():
             self.store.db.execute(
                 "UPDATE jobs SET status=?,error=?,plan_id=?,finished_at=?,"
@@ -144,13 +93,24 @@ class Runner:
                 (status, error, plan_id, now(), status, jid))
             self.store.audit("job." + status, jid, error or plan_id or "")
             job = self.store.job(jid)
-            self.store.after_commit(self._finished, job)
+            self.store.after_commit(self._finished, job, activated)
         return job
 
-    def _finished(self, job):
+    def project_assets(self, pid):
+        with self.condition:
+            assets = set()
+            if self.active_item is not None and self.active_item[0] == pid:
+                assets.update(p.asset for p in self.active_item[1].parts if p.asset)
+            for item_pid, project, _, _ in self.pending.values():
+                if item_pid == pid:
+                    assets.update(p.asset for p in project.parts if p.asset)
+            return assets
+
+    def _finished(self, job, activated):
         if self.active == job["id"]:
             self.active = None
-        self._notify(job, final=True)
+            self.active_item = None
+        self._notify(dict(job, activated=activated), final=True)
 
     def _dispatch(self):
         while True:
@@ -158,21 +118,14 @@ class Runner:
                 self.condition.wait_for(lambda: self.pending or self.closing)
                 if self.closing:
                     return
-                jid, (project, fixed) = self.pending.popitem(last=False)
+                jid, (pid, project, fixed, base_manual_version) = self.pending.popitem(last=False)
                 self.active = jid
+                self.active_item = (pid, project)
             folder = self.store.data / "jobs" / jid
             try:
                 folder.mkdir()
-                # --compute intentionally receives no image bytes. Send only their
-                # rectangular footprints and original allowed rotations; otherwise
-                # the dense solver's internal validation sees missing assets.
-                geometry = project_data(project)
-                for part in geometry["parts"]:
-                    part["asset"] = ""
-                (folder / "input.json").write_text(
-                    dumps(dict(project=geometry, fixed=[asdict(p) for p in fixed])),
-                    encoding="utf-8")
-                self._run(jid, folder, project, fixed)
+                prepare_compute_input(folder, project, fixed)
+                self._run(jid, folder, project, fixed, base_manual_version)
             except Exception as exc:
                 with self.condition:
                     if self.active == jid:
@@ -183,21 +136,15 @@ class Runner:
             finally:
                 with self.condition:
                     self.process = None
+                    if self.active is None:
+                        self.active_item = None
                 shutil.rmtree(folder, ignore_errors=True)
 
-    def _run(self, jid, folder, project, fixed):
+    def _run(self, jid, folder, project, fixed, base_manual_version):
         with self.condition:
             if self.active != jid:
                 return
-            command = [sys.executable]
-            if not getattr(sys, "frozen", False):
-                command.append(str(ROOT / "main.py"))
-            proc = self.process = subprocess.Popen(
-                [*command, "--compute", str(folder)],
-                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                env=dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1"),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                start_new_session=os.name != "nt")
+            proc = self.process = spawn_compute_process(folder)
             self.store.db.execute("UPDATE jobs SET status='running',started_at=? WHERE id=?", (now(), jid))
             job = self.store.job(jid)
             self._notify(job)
@@ -205,36 +152,21 @@ class Runner:
         while proc.poll() is None:
             try:
                 proc.wait(timeout=0.15)
-            except subprocess.TimeoutExpired:
+            except TimeoutExpired:
                 pass
-            try:
-                data = (folder / "progress.txt").read_text("ascii").split()
-                if data == previous:
-                    continue
-                trial, total, done, count = map(int, data)
-            except (OSError, ValueError):  # worker may still be writing this sample
+            sample = read_progress_sample(folder, previous)
+            if sample is None:
                 continue
-            previous = data
-            percent = 100 * (trial - 1 + done / max(count, 1)) / max(total, 1)
+            previous, trial, total, done, count, percent = sample
             with self.condition:
                 if self.active != jid:
                     return
                 self.store.db.execute("UPDATE jobs SET progress=?,trial=?,total=?,done=?,count=? "
-                                      "WHERE id=?", (min(99, max(0, round(percent, 1))),
-                                                     trial, total, done, count, jid))
+                                      "WHERE id=?", (percent, trial, total, done, count, jid))
                 self._notify(self.store.job(jid))
         if self.active != jid:
             return
-        path = folder / "output.json"
-        if not path.exists():
-            raise ValueError(f"求解进程异常退出，退出码 {proc.returncode}。")
-        result = json.loads(path.read_text("utf-8"))
-        if result.get("error") or proc.returncode:
-            raise ValueError(result.get("error") or f"求解失败，退出码 {proc.returncode}。")
-        plan = plan_from(result["plan"])
-        errors = validate(project, plan)
-        if errors:
-            raise ValueError("；".join(errors[:3]))
+        plan = load_compute_result(folder, proc.returncode, project)
         locks = {(p.uid, p.copy) for p in fixed}
         stats = layout(project, plan, locks, 0)[0]
         pid = job["project_id"]
@@ -247,7 +179,8 @@ class Runner:
                     # Names may be edited without changing the geometric revision.
                     _, project, _, _ = self.store.document(pid)
                 stats["material_cost"] = material_cost(project, stats["sheets"], current["unit_price_m2"])
-                plan_id = self.store.save(pid, project, plan, locks, label=job["label"],
-                                          source="solver", stats=stats)
-                self._finish(jid, "completed", plan_id=plan_id)
-            self.signal(dict(kind="project_updated", project_id=pid, plan_id=plan_id))
+                plan_id, activated = self.store.save(
+                    pid, project, plan, locks, label=job["label"], source="solver", stats=stats,
+                    expected_manual_version=base_manual_version)
+                self._finish(jid, "completed", plan_id=plan_id, activated=activated)
+            self.signal(dict(kind="project_updated", project_id=pid, plan_id=plan_id, activated=activated))

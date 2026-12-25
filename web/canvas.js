@@ -1,197 +1,29 @@
 import {clamp, partColor} from './ui.js';
+import {
+  pointInPlacement,
+  computeBbox,
+  niceStep,
+  sameKey,
+  focusCamera,
+  wheelFactor,
+  evaluateDragHint,
+  visibleGridBounds,
+  visibleHatchRange,
+} from './canvas/geometry.js';
+import {drawClippedPhoto, unsubscribePhotoOwner} from './canvas/photo.js';
+import {drawMeasureOverlay, drawRulersOverlay} from './canvas/overlays.js';
 
-// Shared bitmap asset cache across all canvas instances (Studio, Compare, Mini Overview)
-const photoCache = new Map();
-
-function getPhotoImage(url, onReady) {
-  if (!url) return null;
-  let entry = photoCache.get(url);
-  if (!entry) {
-    const img = new Image();
-    entry = {img, status: 'loading', listeners: new Set()};
-    photoCache.set(url, entry);
-    img.onload = () => {
-      entry.status = 'loaded';
-      for (const fn of entry.listeners) fn();
-      entry.listeners.clear();
-    };
-    img.onerror = () => {
-      entry.status = 'error';
-      entry.listeners.clear();
-    };
-    img.src = url;
-  }
-  if (entry.status === 'loaded') return entry.img;
-  if (entry.status === 'loading' && onReady) entry.listeners.add(onReady);
-  return null;
-}
-
-function pointInRing(px, py, ring) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0], yi = ring[i][1];
-    const xj = ring[j][0], yj = ring[j][1];
-    if (((yi > py) !== (yj > py)) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
-      inside = !inside;
-    }
-  }
-  return inside;
-}
-
-function pointInPlacement(wx, wy, pl) {
-  const b = pl._bbox;
-  if (!b || wx < b[0] || wx > b[2] || wy < b[1] || wy > b[3]) return false;
-  if (!pl.outer || pl.outer.length < 3) return false;
-  if (!pointInRing(wx, wy, pl.outer)) return false;
-  if (pl.holes && pl.holes.length) {
-    for (const hole of pl.holes) {
-      if (hole.length >= 3 && pointInRing(wx, wy, hole)) return false;
-    }
-  }
-  return true;
-}
-
-function computeBbox(outer) {
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const pt of outer) {
-    if (pt[0] < x0) x0 = pt[0];
-    if (pt[1] < y0) y0 = pt[1];
-    if (pt[0] > x1) x1 = pt[0];
-    if (pt[1] > y1) y1 = pt[1];
-  }
-  return [x0, y0, x1, y1];
-}
-
-function niceStep(rawMm) {
-  if (rawMm <= 0) return 10;
-  const pow = 10 ** Math.floor(Math.log10(rawMm));
-  const norm = rawMm / pow;
-  if (norm <= 1.2) return 1 * pow;
-  if (norm <= 2.5) return 2 * pow;
-  if (norm <= 5.5) return 5 * pow;
-  return 10 * pow;
-}
-
-function sameKey(a, b) {
-  return !!a && !!b && a.uid === b.uid && a.copy === b.copy && a.sheet === b.sheet;
-}
-
-function drawClippedPhoto(ctx, item, partMeta, H, onReady, isLight) {
-  const img = getPhotoImage(partMeta.asset_url, onReady);
-  ctx.save();
-  ctx.clip(item._path, 'evenodd');
-  ctx.fillStyle = img ? '#ffffff' : (isLight ? '#e9f0f6' : '#303945');
-  ctx.fill(item._path, 'evenodd');
-  if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
-    const [x0, y0, x1, y1] = item._bbox;
-    const cx = (x0 + x1) * 0.5;
-    const cy = H - (y0 + y1) * 0.5;
-    const pw = Number(partMeta.width) || (x1 - x0);
-    const ph = Number(partMeta.height) || (y1 - y0);
-    ctx.translate(cx, cy);
-    // Engineering Y-up CCW angle maps to Canvas Y-down rotation by -angle
-    ctx.rotate((-(item.angle || 0) * Math.PI) / 180);
-    const imgRatio = img.naturalWidth / img.naturalHeight;
-    const partRatio = pw / Math.max(1e-6, ph);
-    let dw = pw, dh = ph;
-    if (partMeta.fit === 'cover') {
-      if (imgRatio > partRatio) { dh = ph; dw = ph * imgRatio; }
-      else { dw = pw; dh = pw / imgRatio; }
-    } else {
-      if (imgRatio > partRatio) { dw = pw; dh = pw / imgRatio; }
-      else { dh = ph; dw = ph * imgRatio; }
-    }
-    ctx.drawImage(img, -dw * 0.5, -dh * 0.5, dw, dh);
-  }
-  ctx.restore();
-}
-
-/**
- * Lightweight miniature plate renderer for the "全板总览" All-Sheets Overview Grid.
- */
-export function renderSheetMiniCanvas(canvas, payload, sheetNo, isLight = true) {
-  const host = canvas.parentElement || canvas;
-  const rect = host.getBoundingClientRect();
-  const w = Math.max(120, Math.round(rect.width));
-  const h = Math.max(90, Math.round(rect.height));
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(w * dpr);
-  canvas.height = Math.round(h * dpr);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = isLight ? '#e6edf3' : '#131619';
-  ctx.fillRect(0, 0, w, h);
-
-  const stock = payload?.stock;
-  if (!stock || !stock.width || !stock.height) {
-    ctx.restore();
-    return;
-  }
-  const W = stock.width;
-  const H = stock.height;
-  const pad = 12;
-  const s = Math.min((w - pad * 2) / W, (h - pad * 2) / H);
-  const ox = (w - W * s) * 0.5;
-  const oy = (h - H * s) * 0.5;
-
-  ctx.fillStyle = isLight ? '#ffffff' : '#2a3038';
-  ctx.fillRect(ox, oy, W * s, H * s);
-  ctx.strokeStyle = isLight ? '#8fa3b5' : '#4a5562';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(ox, oy, W * s, H * s);
-
-  const placements = (payload.placements || []).filter(p => p.sheet === sheetNo);
-  const sorted = [...placements].sort((a, b) => (a.hole_nested ? 1 : 0) - (b.hole_nested ? 1 : 0));
-
-  ctx.translate(ox, oy);
-  ctx.scale(s, s);
-  const inv = 1 / s;
-
-  for (const raw of sorted) {
-    if (!Array.isArray(raw.outer) || raw.outer.length < 3) continue;
-    const path = new Path2D();
-    path.moveTo(raw.outer[0][0], H - raw.outer[0][1]);
-    for (let i = 1; i < raw.outer.length; i++) path.lineTo(raw.outer[i][0], H - raw.outer[i][1]);
-    path.closePath();
-    if (Array.isArray(raw.holes)) {
-      for (const ring of raw.holes) {
-        if (!ring || ring.length < 3) continue;
-        path.moveTo(ring[0][0], H - ring[0][1]);
-        for (let i = 1; i < ring.length; i++) path.lineTo(ring[i][0], H - ring[i][1]);
-        path.closePath();
-      }
-    }
-    const partMeta = payload.parts?.[raw.uid];
-    const bbox = Array.isArray(raw.bbox) && raw.bbox.length === 4 ? raw.bbox : computeBbox(raw.outer);
-    if (partMeta?.asset_url) {
-      drawClippedPhoto(ctx, {_path: path, _bbox: bbox, angle: raw.angle}, partMeta, H,
-        () => renderSheetMiniCanvas(canvas, payload, sheetNo, isLight), isLight);
-      ctx.strokeStyle = isLight ? '#5c7388' : '#7f93a8';
-      ctx.lineWidth = 0.7 * inv;
-      ctx.stroke(path);
-    } else {
-      const pal = partColor(raw.uid, isLight);
-      ctx.fillStyle = raw.hole_nested ? (isLight ? '#fae4b5' : '#634b1e') : pal.fill;
-      ctx.fill(path, 'evenodd');
-      ctx.strokeStyle = raw.hole_nested ? '#d99a1e' : pal.stroke;
-      ctx.lineWidth = (raw.hole_nested ? 1.1 : 0.7) * inv;
-      ctx.stroke(path);
-    }
-  }
-  ctx.restore();
-}
+export {renderSheetMiniCanvas} from './canvas/mini.js';
 
 /**
  * Precision 2D CAD Drafting Canvas for HexingNest.
  * Features:
  * - Synchronous first-frame rendering (never flashes blank on headless/fast loads)
- * - Y-up engineering mm coordinates, scale-adaptive grid, millimeter rulers
+ * - Y-up engineering mm coordinates, cached dot backdrop pattern, scale-adaptive grid, mm rulers
+ * - Offscreen static snapshot during drag for 60–120 FPS smooth dragging even on 300+ part sheets
+ * - Optimistic pending drop preview so released parts never flicker back to the old slot
+ * - Drag auto-snap hint guides (Alt temporarily disables auto-snap); drag never auto-locks
  * - Real upright embedded bitmap/photo rendering clipped to polygon (contain/cover)
- * - Display layers: grid, rulers, margin frame, envelope/remnant hatch, hole-nested gold,
- *   locked blueprint steel, part labels
  * - Interactive tools: Select/Drag move (0.5mm / Shift 0.1mm), Two-Point Vertex-Snap Measure Caliper
  * - Camera sync API for Compare Lab dual-sheet synchronized panning & zooming
  */
@@ -211,6 +43,7 @@ export class NestCanvas {
     this.payload = null;
     this.sheet = 1;
     this.items = [];
+    this._otherBboxes = [];
     this.selected = null; // {uid, copy, sheet}
     this.highlightUid = '';
     this.hovered = null;
@@ -239,7 +72,7 @@ export class NestCanvas {
     this._needsFit = true;
     this._raf = 0;
 
-    // Pointer interaction state
+    // Pointer interaction & fast drag snapshot state
     this._dragMode = ''; // 'pan' | 'move'
     this._pointerId = null;
     this._downX = 0;
@@ -248,26 +81,44 @@ export class NestCanvas {
     this._lastY = 0;
     this._moved = false;
     this._dragItem = null;
+    this._dragContext = null;
     this._dragDxMm = 0;
     this._dragDyMm = 0;
+    this._dragHint = null;
+    this._dragAltDown = false;
+    this._dragBaseCanvas = null;
+    this._dragBaseKey = '';
+    this._pendingMove = null; // {token, item, dx, dy, hint, snap}
+    this._pendingToken = 0;
+    this._dotPatternCache = new Map();
     this._spaceDown = false;
+    this._onPhotoReady = () => {
+      this._invalidateDragBase();
+      this.invalidate();
+    };
 
     this._onWheel = this._handleWheel.bind(this);
     this._onPointerDown = this._handlePointerDown.bind(this);
     this._onPointerMove = this._handlePointerMove.bind(this);
     this._onPointerUp = this._handlePointerUp.bind(this);
+    this._onPointerCancel = this._handlePointerCancel.bind(this);
     this._onPointerLeave = this._handlePointerLeave.bind(this);
     this._onKeyDown = this._handleKeyDown.bind(this);
     this._onKeyUp = this._handleKeyUp.bind(this);
+    this._onBlur = () => {
+      this._spaceDown = false;
+      if (this._pointerId != null) this.cancelDrag();
+    };
 
     canvas.addEventListener('wheel', this._onWheel, {passive: false});
     canvas.addEventListener('pointerdown', this._onPointerDown);
     canvas.addEventListener('pointermove', this._onPointerMove);
     canvas.addEventListener('pointerup', this._onPointerUp);
-    canvas.addEventListener('pointercancel', this._onPointerUp);
+    canvas.addEventListener('pointercancel', this._onPointerCancel);
     canvas.addEventListener('pointerleave', this._onPointerLeave);
     window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('blur', this._onBlur);
 
     this._ro = new ResizeObserver(() => this.resize());
     this._ro.observe(canvas.parentElement || canvas);
@@ -276,19 +127,44 @@ export class NestCanvas {
 
   destroy() {
     cancelAnimationFrame(this._raf);
+    unsubscribePhotoOwner(this);
+    this._invalidateDragBase();
+    this._dotPatternCache.clear();
     this._ro?.disconnect();
     this.canvas.removeEventListener('wheel', this._onWheel);
     this.canvas.removeEventListener('pointerdown', this._onPointerDown);
     this.canvas.removeEventListener('pointermove', this._onPointerMove);
     this.canvas.removeEventListener('pointerup', this._onPointerUp);
-    this.canvas.removeEventListener('pointercancel', this._onPointerUp);
+    this.canvas.removeEventListener('pointercancel', this._onPointerCancel);
     this.canvas.removeEventListener('pointerleave', this._onPointerLeave);
     window.removeEventListener('keydown', this._onKeyDown);
     window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('blur', this._onBlur);
+  }
+
+  _invalidateDragBase() {
+    this._dragBaseKey = '';
+  }
+
+  _getDotPattern(ctx, isLight) {
+    const key = isLight ? 'light' : 'dark';
+    if (this._dotPatternCache.has(key)) return this._dotPatternCache.get(key);
+    const tile = document.createElement('canvas');
+    tile.width = 22;
+    tile.height = 22;
+    const tctx = tile.getContext('2d');
+    if (tctx) {
+      tctx.fillStyle = isLight ? 'rgba(19, 42, 56, 0.11)' : 'rgba(173, 184, 196, 0.09)';
+      tctx.fillRect(0, 0, 1.2, 1.2);
+    }
+    const pat = ctx.createPattern(tile, 'repeat');
+    this._dotPatternCache.set(key, pat);
+    return pat;
   }
 
   setOptions(opts) {
     Object.assign(this, opts);
+    this._invalidateDragBase();
     this.invalidate();
   }
 
@@ -308,7 +184,7 @@ export class NestCanvas {
     this.invalidate();
   }
 
-  setData(payload, sheet = 1, {fit = false} = {}) {
+  setData(payload, sheet = 1, {fit = false, clearPending = true, settledToken = null, source = 'external'} = {}) {
     const prevStock = this.payload?.stock;
     const nextStock = payload?.stock;
     const stockChanged = !prevStock || !nextStock
@@ -316,7 +192,38 @@ export class NestCanvas {
       || prevStock.height !== nextStock.height;
     this.payload = payload || null;
     this.sheet = sheet;
+    if (settledToken != null) {
+      if (this._pendingMove && this._pendingMove.token <= settledToken) {
+        this._pendingMove = null;
+      }
+    } else if (clearPending) {
+      this._pendingMove = null;
+    }
+    this._invalidateDragBase();
     this._rebuildSheetItems();
+    if (this._dragMode === 'move' && this._dragContext) {
+      const ctx = this._dragContext;
+      const cur = this.items.find(it => it.uid === ctx.uid && it.copy === ctx.copy && it.sheet === ctx.sheet);
+      const samePlan = (this.payload?.plan_id || '') === ctx.planId;
+      const validDrag = (this.payload?.project_id || '') === ctx.projectId
+        && this.sheet === ctx.sheet
+        && !this.payload?.stale
+        && (samePlan || source === 'local_edit')
+        && cur && !cur.locked
+        && this._dragItem
+        && cur.x === this._dragItem.x
+        && cur.y === this._dragItem.y
+        && cur.angle === this._dragItem.angle;
+      if (validDrag) {
+        this._dragItem = cur;
+        if (source === 'local_edit') {
+          this._dragContext = {...ctx, planId: this.payload?.plan_id || ''};
+        }
+        this._otherBboxes = this.items.filter(it => !sameKey(it, cur)).map(it => it._bbox);
+      } else {
+        this.cancelDrag();
+      }
+    }
     if (this.selected) {
       const still = this.items.find(it => sameKey(it, this.selected));
       if (!still) this.selected = null;
@@ -334,7 +241,12 @@ export class NestCanvas {
   }
 
   setSheet(sheet, {fit = false} = {}) {
+    if (this._dragMode === 'move' && sheet !== this._dragContext?.sheet) {
+      this.cancelDrag();
+    }
     this.sheet = sheet;
+    this._pendingMove = null;
+    this._invalidateDragBase();
     this._rebuildSheetItems();
     this.hovered = null;
     this._measurePts = [];
@@ -352,20 +264,45 @@ export class NestCanvas {
 
   setSelected(sel) {
     this.selected = sel ? {uid: sel.uid, copy: sel.copy, sheet: sel.sheet} : null;
+    this._invalidateDragBase();
     this.invalidate();
   }
 
   setHighlightUid(uid) {
     this.highlightUid = uid || '';
+    this._invalidateDragBase();
     this.invalidate();
   }
 
-  clearGhost() {
+  cancelDrag() {
+    if (this._pointerId == null) return false;
+    try { this.canvas.releasePointerCapture(this._pointerId); } catch { /* ignore */ }
+    this._pointerId = null;
     this._dragMode = '';
     this._dragItem = null;
+    this._dragContext = null;
+    this._moved = false;
     this._dragDxMm = 0;
     this._dragDyMm = 0;
+    this._dragHint = null;
+    this._dragAltDown = false;
+    this._axisDrag = false;
+    this.canvas.style.cursor = this.mode === 'measure' ? 'crosshair' : 'default';
+    this._invalidateDragBase();
     this.invalidate();
+    return true;
+  }
+
+  clearPendingMove(token = null) {
+    if (token == null || this._pendingMove?.token === token) {
+      this._pendingMove = null;
+      this._invalidateDragBase();
+      this.invalidate();
+    }
+  }
+
+  clearGhost(token = null) {
+    this.clearPendingMove(token);
   }
 
   getCamera() {
@@ -377,12 +314,14 @@ export class NestCanvas {
     this.scale = cam.scale;
     this.ox = cam.ox;
     this.oy = cam.oy;
+    this._invalidateDragBase();
     this._emitZoom();
     this.invalidate();
   }
 
   _rebuildSheetItems() {
     this.items = [];
+    this._otherBboxes = [];
     if (!this.payload?.placements) return;
     const H = this.payload.stock?.height || 0;
     const hasLockList = Array.isArray(this.payload.locks);
@@ -444,6 +383,7 @@ export class NestCanvas {
     this.dpr = dpr;
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
+    this._invalidateDragBase();
     if (this._needsFit && this.payload?.stock) {
       this._needsFit = false;
       this.fitToView({immediate: true});
@@ -469,14 +409,24 @@ export class NestCanvas {
     const padB = 30;
     const availW = Math.max(40, this.cssW - padL - padR);
     const availH = Math.max(40, this.cssH - padT - padB);
-    this.scale = clamp(Math.min(availW / stock.width, availH / stock.height), 0.04, 40);
+    this.scale = Math.min(availW / stock.width, availH / stock.height, 40);
     this.ox = padL + (availW - stock.width * this.scale) * 0.5;
     this.oy = padT + (availH - stock.height * this.scale) * 0.5;
+    this._invalidateDragBase();
     this._emitZoom();
     if (!immediate) {
       this._emitCamera();
       this.invalidate();
     }
+  }
+
+  focusSelected(inspector) {
+    const item = this.items.find(it => sameKey(it, this.selected));
+    if (!item || this._dragMode) return;
+    const view = focusCamera(item._bbox, this.payload.stock, this.cssW, this.cssH, inspector);
+    if (!view) return;
+    this.setCamera(view);
+    this._emitCamera();
   }
 
   resetOneToOne() {
@@ -485,6 +435,7 @@ export class NestCanvas {
     this.scale = 1;
     this.ox = (this.cssW - stock.width * this.scale) * 0.5;
     this.oy = (this.cssH - stock.height * this.scale) * 0.5;
+    this._invalidateDragBase();
     this._emitZoom();
     this._emitCamera();
     this.invalidate();
@@ -492,13 +443,17 @@ export class NestCanvas {
 
   zoomBy(factor, cx = this.cssW * 0.5, cy = this.cssH * 0.5) {
     const prev = this.scale;
-    const next = clamp(prev * factor, 0.04, 40);
+    const stock = this.payload?.stock;
+    const min = stock ? Math.min(0.04, Math.max(20, this.cssW - 80) / stock.width,
+      Math.max(20, this.cssH - 70) / stock.height) : 0.04;
+    const next = clamp(prev * factor, min, 40);
     if (next === prev) return;
     const wx = (cx - this.ox) / prev;
     const sy = (cy - this.oy) / prev;
     this.scale = next;
     this.ox = cx - wx * next;
     this.oy = cy - sy * next;
+    this._invalidateDragBase();
     this._emitZoom();
     this._emitCamera();
     this.invalidate();
@@ -584,23 +539,32 @@ export class NestCanvas {
     if (e.code === 'Space' && !(typeof e.target?.closest === 'function' && e.target.closest('input,textarea,select,[contenteditable]'))) {
       this._spaceDown = true;
     }
+    if (e.key === 'Alt') {
+      this._dragAltDown = true;
+      if (this._dragMode === 'move' && this._moved) this.invalidate();
+    }
   }
 
   _handleKeyUp(e) {
     if (e.code === 'Space') this._spaceDown = false;
+    if (e.key === 'Alt') {
+      this._dragAltDown = false;
+      if (this._dragMode === 'move' && this._moved) this.invalidate();
+    }
   }
 
   _handleWheel(e) {
     e.preventDefault();
+    if (this._dragMode) return;
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+    const factor = wheelFactor(e.deltaY, e.deltaMode);
     this.zoomBy(factor, sx, sy);
   }
 
   _handlePointerDown(e) {
-    if (e.button !== 0 && e.button !== 1) return;
+    if (this._pointerId != null || (e.button !== 0 && e.button !== 1)) return;
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -608,6 +572,8 @@ export class NestCanvas {
     this._downX = this._lastX = sx;
     this._downY = this._lastY = sy;
     this._moved = false;
+    this._axisDrag = false;
+    this._dragAltDown = Boolean(e.altKey);
     try { this.canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
     if (e.button === 1 || this._spaceDown) {
@@ -635,15 +601,30 @@ export class NestCanvas {
     }
 
     const hit = this.hitTest(sx, sy);
-    if (this.readOnly || !hit || this.payload?.stale) {
+    if (this.readOnly || !hit || this.payload?.stale || hit.locked) {
+      if (hit && hit.locked && !this.readOnly) {
+        this.selected = {uid: hit.uid, copy: hit.copy, sheet: hit.sheet};
+        this.onSelect?.(hit);
+      }
       this._dragMode = 'pan';
       this._dragItem = null;
       this.canvas.style.cursor = 'grabbing';
+      if (hit && hit.locked) this.invalidate();
     } else {
       this._dragMode = 'move';
       this._dragItem = hit;
+      this._dragContext = {
+        projectId: this.payload?.project_id || '',
+        planId: this.payload?.plan_id || '',
+        sheet: this.sheet,
+        uid: hit.uid,
+        copy: hit.copy,
+      };
       this._dragDxMm = 0;
       this._dragDyMm = 0;
+      this._dragHint = {status: 'clear', guides: []};
+      this._otherBboxes = this.items.filter(it => !sameKey(it, hit)).map(it => it._bbox);
+      this._invalidateDragBase();
       this.selected = {uid: hit.uid, copy: hit.copy, sheet: hit.sheet};
       this.onSelect?.(hit);
       this.invalidate();
@@ -676,6 +657,7 @@ export class NestCanvas {
       if (this._dragMode === 'pan') {
         this.ox += dxPx;
         this.oy += dyPx;
+        this._invalidateDragBase();
         this._emitCamera();
         this.invalidate();
       } else if (this._dragMode === 'move' && this._dragItem && this._moved) {
@@ -684,6 +666,19 @@ export class NestCanvas {
         const step = e.shiftKey ? 0.1 : 0.5;
         this._dragDxMm = Math.round(rawDx / step) * step;
         this._dragDyMm = Math.round(rawDy / step) * step;
+        this._axisDrag = Boolean(e.ctrlKey);
+        if (this._axisDrag) {
+          if (Math.abs(rawDx) >= Math.abs(rawDy)) this._dragDyMm = 0;
+          else this._dragDxMm = 0;
+        }
+        this._dragAltDown = Boolean(e.altKey);
+        this._dragHint = evaluateDragHint(
+          this._dragItem._bbox,
+          this._dragDxMm,
+          this._dragDyMm,
+          this._otherBboxes,
+          this.payload?.stock,
+        );
         this.canvas.style.cursor = 'move';
         this.invalidate();
       }
@@ -703,7 +698,7 @@ export class NestCanvas {
       this.invalidate();
     }
     this.canvas.style.cursor = hit
-      ? (this.readOnly || this.payload?.stale ? 'pointer' : 'grab')
+      ? (this.readOnly || this.payload?.stale || hit.locked ? 'pointer' : 'grab')
       : (this._spaceDown ? 'grab' : 'default');
     this.onHover?.(hit, {x: sx, y: sy});
   }
@@ -717,13 +712,23 @@ export class NestCanvas {
 
     const mode = this._dragMode;
     const item = this._dragItem;
+    const dragCtx = this._dragContext;
     const moved = this._moved;
     const dx = this._dragDxMm;
     const dy = this._dragDyMm;
+    const hint = this._dragHint;
+    // A free snap could move a constrained drop off its chosen axis.
+    const snap = !e.altKey && !this._axisDrag;
 
     this._pointerId = null;
     this._dragMode = '';
     this._dragItem = null;
+    this._dragContext = null;
+    this._moved = false;
+    this._dragDxMm = 0;
+    this._dragDyMm = 0;
+    this._dragHint = null;
+    this._dragAltDown = Boolean(e.altKey);
     this.canvas.style.cursor = this.mode === 'measure' ? 'crosshair' : 'default';
 
     if (mode === 'pan' && !moved && this.mode === 'select') {
@@ -735,30 +740,42 @@ export class NestCanvas {
     }
 
     if (mode === 'move' && item && moved && (Math.abs(dx) >= 0.05 || Math.abs(dy) >= 0.05)) {
-      if (this.onTransform) {
-        Promise.resolve(this.onTransform({
+      const cur = this.items.find(it => sameKey(it, item));
+      const sameTarget = dragCtx
+        && (this.payload?.project_id || '') === dragCtx.projectId
+        && (this.payload?.plan_id || '') === dragCtx.planId
+        && this.sheet === dragCtx.sheet
+        && !this.payload?.stale
+        && cur && !cur.locked;
+      if (this.onTransform && sameTarget) {
+        const cleanDx = Number(dx.toFixed(2));
+        const cleanDy = Number(dy.toFixed(2));
+        const token = ++this._pendingToken;
+        // Keep the released part visually at the drop slot until the backend confirms or rejects.
+        this._pendingMove = {token, item, dx: cleanDx, dy: cleanDy, hint, snap};
+        this.invalidate();
+        this.onTransform({
           uid: item.uid,
           copy: Math.round(item.copy),
           sheet: Math.round(item.sheet),
-          dx: Number(dx.toFixed(2)),
-          dy: Number(dy.toFixed(2)),
+          dx: cleanDx,
+          dy: cleanDy,
           angle: Math.round(item.angle),
-          lock_after: true,
-        })).finally(() => {
-          this._dragDxMm = 0;
-          this._dragDyMm = 0;
-          this.invalidate();
-        });
+          snap,
+        }, {context: dragCtx, token});
       } else {
-        this._dragDxMm = 0;
-        this._dragDyMm = 0;
+        this._invalidateDragBase();
         this.invalidate();
       }
     } else {
-      this._dragDxMm = 0;
-      this._dragDyMm = 0;
+      this._invalidateDragBase();
       this.invalidate();
     }
+  }
+
+  _handlePointerCancel(e) {
+    if (this._pointerId !== e.pointerId) return;
+    this.cancelDrag();
   }
 
   _handlePointerLeave() {
@@ -775,13 +792,33 @@ export class NestCanvas {
     this.onHover?.(null, null);
   }
 
-  render() {
-    const ctx = this.ctx;
-    if (!ctx) return;
+  _ensureDragBaseCanvas(activeItem, isLight) {
     const w = this.cssW;
     const h = this.cssH;
     const dpr = this.dpr;
-    const isLight = document.documentElement.dataset.theme !== 'dark';
+    const snapKey = `${w}x${h}@${dpr}|${this.scale}|${this.ox}|${this.oy}|${isLight}|${activeItem.uid}#${activeItem.copy}#${activeItem.sheet}`;
+    if (this._dragBaseCanvas && this._dragBaseKey === snapKey) {
+      return this._dragBaseCanvas;
+    }
+    if (!this._dragBaseCanvas) {
+      this._dragBaseCanvas = document.createElement('canvas');
+    }
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (this._dragBaseCanvas.width !== targetW) this._dragBaseCanvas.width = targetW;
+    if (this._dragBaseCanvas.height !== targetH) this._dragBaseCanvas.height = targetH;
+    const bctx = this._dragBaseCanvas.getContext('2d');
+    if (bctx) {
+      this._renderScene(bctx, {excludeItem: activeItem, isLight});
+      this._dragBaseKey = snapKey;
+    }
+    return this._dragBaseCanvas;
+  }
+
+  _renderScene(ctx, {excludeItem = null, isLight}) {
+    const w = this.cssW;
+    const h = this.cssH;
+    const dpr = this.dpr;
 
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -790,16 +827,18 @@ export class NestCanvas {
     ctx.fillStyle = isLight ? '#e6edf3' : '#131619';
     ctx.fillRect(0, 0, w, h);
 
-    // Fine engineering graph-paper backdrop dots
+    // Cached engineering graph-paper backdrop dot pattern (single GPU fill)
     if (this.showGrid) {
-      ctx.fillStyle = isLight ? 'rgba(19, 42, 56, 0.11)' : 'rgba(173, 184, 196, 0.09)';
-      const spacing = 22;
-      const offX = ((this.ox % spacing) + spacing) % spacing;
-      const offY = ((this.oy % spacing) + spacing) % spacing;
-      for (let gx = offX; gx < w; gx += spacing) {
-        for (let gy = offY; gy < h; gy += spacing) {
-          ctx.fillRect(gx, gy, 1.2, 1.2);
-        }
+      const pattern = this._getDotPattern(ctx, isLight);
+      if (pattern) {
+        const spacing = 22;
+        const offX = ((this.ox % spacing) + spacing) % spacing;
+        const offY = ((this.oy % spacing) + spacing) % spacing;
+        ctx.save();
+        ctx.translate(offX, offY);
+        ctx.fillStyle = pattern;
+        ctx.fillRect(-offX, -offY, w + spacing, h + spacing);
+        ctx.restore();
       }
     }
 
@@ -830,9 +869,15 @@ export class NestCanvas {
     ctx.lineWidth = 1.2;
     ctx.strokeRect(ox, oy, W * s, H * s);
 
-    // Scale-adaptive drafting grid inside sheet
+    // Scale-adaptive drafting grid inside sheet (clipped to visible viewport)
     if (this.showGrid) {
       const gridStep = niceStep(64 / s);
+      const visX0 = -ox / s;
+      const visX1 = (this.cssW - ox) / s;
+      const visY0 = H - (this.cssH - oy) / s;
+      const visY1 = H + oy / s;
+      const xRange = visibleGridBounds(W, gridStep, visX0, visX1);
+      const yRange = visibleGridBounds(H, gridStep, visY0, visY1);
       ctx.save();
       ctx.beginPath();
       ctx.rect(ox, oy, W * s, H * s);
@@ -840,12 +885,12 @@ export class NestCanvas {
       ctx.strokeStyle = isLight ? 'rgba(19, 42, 56, 0.065)' : 'rgba(200, 214, 229, 0.06)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let x = gridStep; x < W; x += gridStep) {
+      for (let x = xRange.start; x < xRange.end; x += gridStep) {
         const px = Math.round(ox + x * s) + 0.5;
         ctx.moveTo(px, oy);
         ctx.lineTo(px, oy + H * s);
       }
-      for (let y = gridStep; y < H; y += gridStep) {
+      for (let y = yRange.start; y < yRange.end; y += gridStep) {
         const py = Math.round(oy + (H - y) * s) + 0.5;
         ctx.moveTo(ox, py);
         ctx.lineTo(ox + W * s, py);
@@ -894,15 +939,18 @@ export class NestCanvas {
         ctx.clip();
         ctx.fillStyle = isLight ? 'rgba(15, 118, 110, 0.065)' : 'rgba(20, 184, 166, 0.08)';
         ctx.fillRect(rx, ry, rw, rh);
-        // Subtle 45° architectural drafting hatch
-        ctx.strokeStyle = isLight ? 'rgba(15, 118, 110, 0.14)' : 'rgba(45, 212, 191, 0.14)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let d = -rh; d < rw + rh; d += 12) {
-          ctx.moveTo(rx + d, ry + rh);
-          ctx.lineTo(rx + d + rh, ry);
+        // Subtle 45° architectural drafting hatch (clipped to visible viewport)
+        const hatch = visibleHatchRange(rx, ry, rw, rh, this.cssW, this.cssH, 12);
+        if (hatch) {
+          ctx.strokeStyle = isLight ? 'rgba(15, 118, 110, 0.14)' : 'rgba(45, 212, 191, 0.14)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let d = hatch.start; d < hatch.end; d += 12) {
+            ctx.moveTo(rx + d, ry + rh);
+            ctx.lineTo(rx + d + rh, ry);
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
         ctx.restore();
 
         ctx.save();
@@ -951,6 +999,17 @@ export class NestCanvas {
     const baseLineW = clamp(1.1 * invScale, 0.35 * invScale, 2.0 * invScale);
 
     for (const item of this.items) {
+      if (excludeItem && sameKey(item, excludeItem)) {
+        // Leave a faint dashed outline at the original pocket slot.
+        ctx.save();
+        ctx.setLineDash([4 * invScale, 3 * invScale]);
+        ctx.strokeStyle = isLight ? 'rgba(15, 118, 110, 0.35)' : 'rgba(45, 212, 191, 0.35)';
+        ctx.lineWidth = 1.1 * invScale;
+        ctx.stroke(item._path);
+        ctx.restore();
+        continue;
+      }
+
       const isSelected = sameKey(item, this.selected);
       const isHovered = sameKey(item, this.hovered);
       const isUidHi = this.highlightUid && item.uid === this.highlightUid;
@@ -959,7 +1018,7 @@ export class NestCanvas {
       const pal = partColor(item.uid, isLight);
 
       if (item._part?.asset_url) {
-        drawClippedPhoto(ctx, item, item._part, H, () => this.invalidate(), isLight);
+        drawClippedPhoto(ctx, item, item._part, H, this._onPhotoReady, isLight, this);
       } else {
         ctx.fillStyle = isHoleNested
           ? (isLight ? '#fdf0cf' : '#5e491c')
@@ -1004,42 +1063,30 @@ export class NestCanvas {
       }
       ctx.stroke(item._path);
 
-      // Emphasize inner holes slightly for precision clarity
-      if (item._holePaths.length) {
+      // LOD optimization: skip tiny inner hole outlines when zoomed far out
+      const sw = (item._bbox[2] - item._bbox[0]) * s;
+      const sh = (item._bbox[3] - item._bbox[1]) * s;
+      if (item._holePaths.length && (sw >= 12 || sh >= 12)) {
         ctx.strokeStyle = isLight ? 'rgba(19, 42, 56, 0.42)' : 'rgba(230, 237, 243, 0.42)';
         ctx.lineWidth = 0.85 * invScale;
         for (const hp of item._holePaths) ctx.stroke(hp);
       }
     }
 
-    // Drag move ghost contour in world space
-    if (this._dragMode === 'move' && this._dragItem && this._moved) {
-      ctx.save();
-      ctx.translate(this._dragDxMm, -this._dragDyMm);
-      ctx.fillStyle = isLight ? 'rgba(15, 118, 110, 0.22)' : 'rgba(45, 212, 191, 0.26)';
-      ctx.strokeStyle = isLight ? '#0f766e' : '#2dd4bf';
-      ctx.lineWidth = 1.9 * invScale;
-      ctx.setLineDash([6 * invScale, 4 * invScale]);
-      ctx.fill(this._dragItem._path, 'evenodd');
-      ctx.stroke(this._dragItem._path);
-      ctx.restore();
-    }
-
     ctx.restore(); // exit world transform
 
-    // Screen-space dimension guides for selected part
-    if (this.selected) {
+    // Screen-space dimension guides for selected part (when not dragging it)
+    if (this.selected && (!excludeItem || !sameKey(this.selected, excludeItem))) {
       const selItem = this.items.find(it => sameKey(it, this.selected));
       if (selItem) {
         const [x0, y0, x1, y1] = selItem._bbox;
         const sx0 = ox + x0 * s;
-        const sy1 = oy + (H - y0) * s; // bottom edge (y0)
-        const sy0 = oy + (H - y1) * s; // top edge (y1)
+        const sy1 = oy + (H - y0) * s;
+        const sy0 = oy + (H - y1) * s;
         ctx.save();
         ctx.setLineDash([3, 3]);
         ctx.strokeStyle = isLight ? 'rgba(15, 118, 110, 0.5)' : 'rgba(45, 212, 191, 0.55)';
         ctx.lineWidth = 1;
-        // Project X to top edge and Y to left edge
         ctx.beginPath();
         ctx.moveTo(sx0, sy0);
         ctx.lineTo(sx0, oy);
@@ -1055,6 +1102,7 @@ export class NestCanvas {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (const item of this.items) {
+      if (excludeItem && sameKey(item, excludeItem)) continue;
       const [x0, y0, x1, y1] = item._bbox;
       const sx0 = ox + x0 * s;
       const sy0 = oy + (H - y1) * s;
@@ -1094,7 +1142,7 @@ export class NestCanvas {
         ctx.stroke();
       }
 
-      // Crisp part label (suppress on photo parts unless selected; measure real width so CJK never overflows)
+      // Crisp part label
       const isPhoto = Boolean(item._part?.asset_url);
       const isSel = sameKey(item, this.selected);
       const isHov = sameKey(item, this.hovered);
@@ -1136,179 +1184,155 @@ export class NestCanvas {
       }
     }
 
-    // Drag offset readout pill
-    if (this._dragMode === 'move' && this._dragItem && this._moved) {
-      const text = `ΔX ${this._dragDxMm >= 0 ? '+' : ''}${this._dragDxMm.toFixed(1)}  ΔY ${this._dragDyMm >= 0 ? '+' : ''}${this._dragDyMm.toFixed(1)} mm`;
-      ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
-      const tw = ctx.measureText(text).width + 16;
-      const bx = clamp(this._lastX + 14, 10, w - tw - 10);
-      const by = clamp(this._lastY - 30, 10, h - 30);
-      ctx.fillStyle = '#132a38';
-      ctx.strokeStyle = '#14b8a6';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(bx, by, tw, 22, 5);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#5eead4';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(text, bx + 8, by + 11);
-    }
-
-    // Measure Caliper Overlay
-    if (this.mode === 'measure') {
-      this._drawMeasure(ctx, isLight);
-    }
-
-    ctx.restore();
-
-    // Engineering Millimeter Rulers
-    if (this.showRulers) {
-      this._drawRulers(ctx, W, H, s, ox, oy, isLight);
-    }
-
     ctx.restore();
   }
 
-  _drawMeasure(ctx, isLight) {
-    // Draw vertex snap reticle under hover cursor
-    if (this._measureHover) {
-      const [hx, hy] = this.worldToScreen(this._measureHover.wx, this._measureHover.wy);
+  _drawFloatingDrag(ctx, active, isLight) {
+    const stock = this.payload?.stock;
+    if (!stock) return;
+    const W = stock.width;
+    const H = stock.height;
+    const s = this.scale;
+    const ox = this.ox;
+    const oy = this.oy;
+    const invScale = 1 / s;
+    const {item, dx, dy, pending, hint} = active;
+    const snapEnabled = pending ? active.snap : !this._dragAltDown && !this._axisDrag;
+    const status = hint?.status || 'clear';
+
+    let strokeColor = isLight ? '#0f766e' : '#2dd4bf';
+    let fillColor = isLight ? 'rgba(15, 118, 110, 0.24)' : 'rgba(45, 212, 191, 0.28)';
+    let pillBorder = '#14b8a6';
+    let pillText = '#5eead4';
+    let hintSuffix = '';
+
+    if (pending) {
+      strokeColor = isLight ? '#0f766e' : '#2dd4bf';
+      fillColor = isLight ? 'rgba(15, 118, 110, 0.30)' : 'rgba(45, 212, 191, 0.34)';
+      hintSuffix = snapEnabled ? ' · 对齐提交中…' : ' · 提交中…';
+    } else if (status === 'snap' || status === 'out') {
+      if (snapEnabled) {
+        strokeColor = '#d97706';
+        fillColor = 'rgba(245, 158, 11, 0.24)';
+        pillBorder = '#f59e0b';
+        pillText = '#fde68a';
+        hintSuffix = status === 'out' ? ' · 松手夹回板边' : ' · 松手自动贴合空位';
+      } else {
+        strokeColor = '#dc2626';
+        fillColor = 'rgba(220, 38, 38, 0.22)';
+        pillBorder = '#ef4444';
+        pillText = '#fecaca';
+        hintSuffix = ' · 位置待校验';
+      }
+    }
+
+    // Alignment guide lines
+    if (hint?.guides?.length) {
       ctx.save();
-      ctx.strokeStyle = this._measureHover.snapped ? '#c26322' : (isLight ? '#0f766e' : '#2dd4bf');
-      ctx.lineWidth = this._measureHover.snapped ? 2 : 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = status === 'clear'
+        ? (isLight ? 'rgba(15, 118, 110, 0.55)' : 'rgba(45, 212, 191, 0.55)')
+        : 'rgba(217, 119, 6, 0.7)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.arc(hx, hy, this._measureHover.snapped ? 6 : 4, 0, Math.PI * 2);
+      for (const guide of hint.guides) {
+        if (guide.axis === 'x') {
+          const px = ox + guide.pos * s;
+          ctx.moveTo(px, oy);
+          ctx.lineTo(px, oy + H * s);
+        } else {
+          const py = oy + (H - guide.pos) * s;
+          ctx.moveTo(ox, py);
+          ctx.lineTo(ox + W * s, py);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
 
-    if (this._measurePts.length === 0) return;
-    const p1 = this._measurePts[0];
-    const p2 = this._measurePts.length >= 2
-      ? this._measurePts[1]
-      : (this._measureHover ? [this._measureHover.wx, this._measureHover.wy] : null);
-    if (!p2) return;
-
-    const [ax, ay] = this.worldToScreen(p1[0], p1[1]);
-    const [bx, by] = this.worldToScreen(p2[0], p2[1]);
-    const dx = p2[0] - p1[0];
-    const dy = p2[1] - p1[1];
-    const dist = Math.hypot(dx, dy);
-
+    // Floating dragged contour in world space
     ctx.save();
-    // Orthogonal ΔX / ΔY guide legs
-    if (Math.abs(bx - ax) > 6 && Math.abs(by - ay) > 6) {
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = 'rgba(194, 99, 34, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, ay);
-      ctx.lineTo(bx, by);
-      ctx.stroke();
-    }
+    ctx.translate(ox, oy);
+    ctx.scale(s, s);
+    ctx.translate(dx, -dy);
+    ctx.fillStyle = fillColor;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 2.0 * invScale;
+    ctx.setLineDash(pending ? [] : [6 * invScale, 4 * invScale]);
+    ctx.fill(item._path, 'evenodd');
+    ctx.stroke(item._path);
+    ctx.restore();
 
-    // Main caliper line
-    ctx.setLineDash([]);
-    ctx.strokeStyle = '#c26322';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay);
-    ctx.lineTo(bx, by);
-    ctx.stroke();
-
-    // Endpoints
-    for (const [px, py] of [[ax, ay], [bx, by]]) {
-      ctx.fillStyle = '#ffffff';
-      ctx.strokeStyle = '#c26322';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(px, py, 3.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Caliper distance readout pill
-    const label = `${dist.toFixed(2)} mm  (ΔX ${Math.abs(dx).toFixed(1)}, ΔY ${Math.abs(dy).toFixed(1)})`;
+    // Drag offset & snap hint readout pill
+    if (!pending && this._axisDrag) hintSuffix += ' · 直线';
+    if (!pending) hintSuffix += ' · Esc 取消';
+    const text = `ΔX ${dx >= 0 ? '+' : ''}${dx.toFixed(1)}  ΔY ${dy >= 0 ? '+' : ''}${dy.toFixed(1)} mm${hintSuffix}`;
+    ctx.save();
     ctx.font = '600 11px "Cascadia Mono", Consolas, monospace';
-    const tw = ctx.measureText(label).width + 16;
-    const mx = clamp((ax + bx) * 0.5 - tw * 0.5, 8, this.cssW - tw - 8);
-    const my = clamp((ay + by) * 0.5 - 28, 8, this.cssH - 28);
+    const tw = ctx.measureText(text).width + 16;
+    const anchorX = pending ? ox + (item._bbox[2] + dx) * s : this._lastX;
+    const anchorY = pending ? oy + (H - (item._bbox[3] + dy)) * s : this._lastY;
+    const bx = clamp(anchorX + 14, 10, this.cssW - tw - 10);
+    const by = clamp(anchorY - 30, 10, this.cssH - 30);
     ctx.fillStyle = '#132a38';
-    ctx.strokeStyle = '#d97736';
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = pillBorder;
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(mx, my, tw, 22, 5);
+    ctx.roundRect(bx, by, tw, 22, 5);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#fde68a';
-    ctx.textAlign = 'center';
+    ctx.fillStyle = pillText;
+    ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(label, mx + tw * 0.5, my + 11);
+    ctx.fillText(text, bx + 8, by + 11);
     ctx.restore();
   }
 
-  _drawRulers(ctx, W, H, s, ox, oy, isLight) {
-    const tickMm = niceStep(74 / s);
-    ctx.save();
-    ctx.font = '500 10px "Cascadia Mono", Consolas, monospace';
-    ctx.fillStyle = isLight ? '#51697d' : '#8596a8';
-    ctx.strokeStyle = isLight ? '#9eb2c4' : '#3d4753';
-    ctx.lineWidth = 1;
+  render() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const isLight = document.documentElement.dataset.theme !== 'dark';
+    const stock = this.payload?.stock;
 
-    // Top X-axis ruler
-    const topY = oy - 6;
-    ctx.beginPath();
-    ctx.moveTo(ox, topY);
-    ctx.lineTo(ox + W * s, topY);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    for (let x = 0; x <= W + 1e-6; x += tickMm) {
-      const px = ox + x * s;
-      if (px >= -20 && px <= this.cssW + 20) {
-        ctx.moveTo(px, topY);
-        ctx.lineTo(px, topY - 5);
-        ctx.fillText(String(Math.round(x)), px, topY - 7);
+    const active = this._pendingMove
+      ? {...this._pendingMove, pending: true}
+      : (this._dragMode === 'move' && this._dragItem && this._moved
+        ? {item: this._dragItem, dx: this._dragDxMm, dy: this._dragDyMm, pending: false, hint: this._dragHint}
+        : null);
+
+    if (active && stock && stock.width && stock.height) {
+      // Ultra-fast drag path: blit cached offscreen background + draw only the floating part.
+      const base = this._ensureDragBaseCanvas(active.item, isLight);
+      ctx.save();
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.drawImage(base, 0, 0, this.cssW, this.cssH);
+      this._drawFloatingDrag(ctx, active, isLight);
+      if (this.showRulers) {
+        drawRulersOverlay(ctx, {W: stock.width, H: stock.height, s: this.scale, ox: this.ox, oy: this.oy, cssW: this.cssW, cssH: this.cssH, isLight});
       }
+      ctx.restore();
+      return;
     }
-    const endPx = ox + W * s;
-    ctx.moveTo(endPx, topY);
-    ctx.lineTo(endPx, topY - 6);
-    if (W % tickMm > tickMm * 0.28) {
-      ctx.fillText(String(Math.round(W)), endPx, topY - 7);
-    }
-    ctx.stroke();
 
-    // Left Y-axis ruler (0 at engineering bottom-left)
-    const leftX = ox - 6;
-    ctx.beginPath();
-    ctx.moveTo(leftX, oy);
-    ctx.lineTo(leftX, oy + H * s);
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (let y = 0; y <= H + 1e-6; y += tickMm) {
-      const py = oy + (H - y) * s;
-      if (py >= -20 && py <= this.cssH + 20) {
-        ctx.moveTo(leftX, py);
-        ctx.lineTo(leftX - 5, py);
-        ctx.fillText(String(Math.round(y)), leftX - 8, py);
+    this._renderScene(ctx, {excludeItem: null, isLight});
+
+    if (stock && stock.width && stock.height) {
+      ctx.save();
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      if (this.mode === 'measure') {
+        drawMeasureOverlay(ctx, {
+          measurePts: this._measurePts,
+          measureHover: this._measureHover,
+          worldToScreen: (wx, wy) => this.worldToScreen(wx, wy),
+          cssW: this.cssW,
+          cssH: this.cssH,
+          isLight,
+        });
       }
+      if (this.showRulers) {
+        drawRulersOverlay(ctx, {W: stock.width, H: stock.height, s: this.scale, ox: this.ox, oy: this.oy, cssW: this.cssW, cssH: this.cssH, isLight});
+      }
+      ctx.restore();
     }
-    const topPy = oy;
-    ctx.moveTo(leftX, topPy);
-    ctx.lineTo(leftX - 6, topPy);
-    if (H % tickMm > tickMm * 0.28) {
-      ctx.fillText(String(Math.round(H)), leftX - 8, topPy);
-    }
-    ctx.stroke();
-
-    // Subtle unit badge near origin
-    ctx.fillStyle = isLight ? '#6c8294' : '#748394';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'top';
-    ctx.fillText('mm', leftX - 4, oy + H * s + 4);
-    ctx.restore();
   }
 }

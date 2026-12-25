@@ -1451,6 +1451,206 @@ def _loose_nested_sheet():
     return project, items
 
 
+@pytest.mark.parametrize("gap", [0, 2.01])
+def test_strip_press_preserves_exact_gap_locks_and_full_height(gap):
+    from nesting.lp_compaction import press_right_edge
+
+    p = Project(120, 45, 3, 3, gap, [Part("t", "tile", rectangle(10, 39), 4)])
+    rows = [Placement("t", i, 3, x, 3, 0) for i, x in
+            enumerate((3, 13 + gap, 70, 80 + gap), 1)]
+    fixed = {("t", 1), ("t", 2)}
+    before = [replace(q) for q in rows]
+    result = press_right_edge(p, rows, fixed)
+    assert rows == before and result[:2] == before[:2]
+    assert result == press_right_edge(p, rows, fixed)
+    assert max(q.x for q in result) < max(q.x for q in rows)
+    assert not validate(p, Plan(0, result))
+    assert min_distance(p, Plan(0, result), 3) == pytest.approx(gap)
+
+
+def test_strip_press_keeps_frame_and_hole_child_valid(monkeypatch):
+    from nesting import lp_compaction
+
+    p, rows = _loose_nested_sheet()
+    fixed = {("B", 1)}
+    result = lp_compaction.press_right_edge(p, rows, fixed)
+    assert result[0] == rows[0] and result[1].x < rows[1].x
+    assert not validate(p, Plan(0, result))
+    _assert_inside(Plan(0, result), *p.parts[1:])
+    monkeypatch.setattr(lp_compaction, "highspy", None)
+    assert lp_compaction.press_right_edge(p, rows, fixed) is rows
+
+
+def test_remnant_only_changes_last_used_sheet_and_never_moves_lock():
+    from nesting import dense
+    from nesting.remnant import finish_remnant
+
+    part = Part("K", "angle", [(0, 0), (14, 0), (14, 6), (8, 6), (8, 12), (0, 12)],
+                17, angles=(0, 180))
+    p = Project(310, 18, 5, 3, 2, [part], revision=8)
+    lock = Placement("K", 2, 4, 3, 3, 0)
+    rows = [Placement("K", 1, 1, 3, 3, 0), lock]
+    rows.extend(Placement("K", i, 4, 18 * (i - 2) + 3, 3, 0) for i in range(3, 18))
+    original = Plan(p.revision, rows)
+    assert not validate(p, original)
+    out = finish_remnant(p, original, (lock,), dense._Jobs(None).run, dense._eval_remnant_worker)
+    assert out.placements[0] == rows[0] and lock in out.placements
+    assert {r.sheet for r in out.placements} == {1, 4}
+    assert not out.unplaced and not validate(p, out)
+    assert max(r.x for r in out.placements) < max(r.x for r in rows)
+    assert score(p, out) <= score(p, original)
+
+
+def _sparse_order():
+    tile = Part("T", "Tile", rectangle(10, 10), qty=6, angles=(0, 180))
+    p = Project(110, 100, 7, 2, 2, [tile], revision=8)
+    prior = Placement("T", 1, 1, 2, 2, 0)
+    first = [Placement("T", 2, 3, 2, 2, 180), Placement("T", 3, 3, 14, 2, 0),
+             Placement("T", 4, 3, 82, 2, 0)]
+    tail = [Placement("T", 5, 5, 2, 2, 0), Placement("T", 6, 5, 32, 2, 0)]
+    return p, Plan(p.revision, [prior] + first + tail), first, tail
+
+
+def test_rebalance_requires_strict_gain_full_identity_and_both_strips():
+    from nesting.rebalance import _select
+    from nesting.remnant import _room
+
+    p, old, a, b = _sparse_order()
+    fixed = [a[0], b[0]]
+    moved = replace(a[2], sheet=5, x=14)
+    good = a[:2] + [moved] + b
+    overlaps = good[:2] + [replace(moved, x=2)] + b
+    short_gap = good[:2] + [replace(moved, x=13.99)] + b
+    narrower = good[:-1] + [replace(b[1], x=33)]
+    less_area = good[:-1] + [replace(b[1], y=4)]
+    area, width = _room(p, p.by_id(), b)
+    assert _room(p, p.by_id(), narrower[2:]) == (area, width - 100)
+    assert _room(p, p.by_id(), less_area[2:])[0] < area
+    assert _room(p, p.by_id(), less_area[2:])[1] == width
+    bad = [None, a + b, overlaps, short_gap, narrower, less_area, good[:-1],
+           good[:-1] + [b[0]], [replace(a[0], angle=0)] + good[1:],
+           good[:2] + [replace(moved, sheet=4)] + b,
+           good[:2] + [replace(moved, angle=90)] + b]
+    assert _select(p, old, a, b, fixed, bad) is old
+    out = _select(p, old, a, b, fixed, bad + [good])
+    assert out == Plan(8, [old.placements[0]] + good)
+    assert score(p, out) < score(p, old) and not validate(p, out)
+
+
+def test_rebalance_sparse_sheets_transfers_unlocked_copy_only():
+    from nesting import dense
+    from nesting.rebalance import rebalance
+    from nesting.remnant import _room
+
+    p, old, a, b = _sparse_order()
+    # A single row has one open slot between the two locked tail tiles.
+    p.height = 14
+    before = [replace(r) for r in old.placements]
+    fixed = [old.placements[0], a[0], a[1], b[0], b[1]]
+    profiles = dense._SHEET_PROFILES[3], dense._SHEET_PROFILES[0]
+    result = rebalance(p, old, fixed, dense._Jobs(None).run, dense._Search, *profiles)
+    assert not validate(p, result) and score(p, result) < score(p, old)
+    assert {v.sheet for v in result.placements} == {1, 3, 5}
+    assert result.placements[0] == before[0] and all(v in result.placements for v in fixed)
+    assert any(v.copy == 4 and v.sheet == 5 for v in result.placements)
+    end = [v for v in result.placements if v.sheet == 5]
+    assert all(x >= y for x, y in zip(_room(p, p.by_id(), end), _room(p, p.by_id(), b)))
+    assert old.placements == before
+
+
+def test_reverse_fill_returns_oversize_to_wide_sheet_and_respects_tail_lock():
+    from nesting import dense
+    from nesting.rebalance import _candidate
+
+    p, old, a, b = _sparse_order()
+    p.parts[0].qty = 5
+    p.parts.append(Part("W", "wide", rectangle(70, 10), angles=(0,)))
+    a[2] = Placement("W", 1, 3, 26, 2, 0)
+    b[1] = replace(b[1], copy=4)
+    fixed = [a[0], b[1]]
+    args = (dense._Search, p, a, b, fixed, grid(42), dense._SHEET_PROFILES[:2], 0)
+    assert _candidate(*args, 15) is None  # would clip the frozen tile
+    rows = _candidate(*args, 0)
+    assert rows and all(v in rows for v in fixed)
+    assert any(v.uid == "W" and v.sheet == 3 for v in rows)
+    assert not validate(p, Plan(p.revision, [old.placements[0]] + rows))
+
+
+def test_rebalance_skips_partial_single_and_pinned_orders():
+    from nesting.model import Missing
+    from nesting.rebalance import rebalance
+
+    p, old, a, b = _sparse_order()
+    partial = Plan(p.revision, old.placements[:-1], [Missing("T", 6, "test")])
+    for plan, fixed in ((partial, ()), (Plan(p.revision, a), ()), (old, a + b)):
+        assert rebalance(p, plan, fixed, None, None, None, None) is plan
+
+
+def test_press_box_preserves_hole_containment_and_works_without_highs(monkeypatch):
+    from nesting import lp_compaction
+    from nesting.remnant import sheet_bounds
+
+    p, rows = _loose_nested_sheet()
+    fixed = {("B", 1)}
+    out = lp_compaction.press_box(p, rows, fixed)
+    assert out[0] == rows[0] and score(p, Plan(0, out)) < score(p, Plan(0, rows))
+    assert not validate(p, Plan(0, out))
+    _assert_inside(Plan(0, out), *p.parts[1:])
+    before = sheet_bounds(p.by_id(), rows)
+    after = sheet_bounds(p.by_id(), out)
+    assert all(x >= y for x, y in zip(after[:2], before[:2]))
+    assert all(x <= y for x, y in zip(after[2:], before[2:]))
+    monkeypatch.setattr(lp_compaction, "highspy", None)
+    assert lp_compaction.press_box(p, rows, fixed) is rows
+
+
+def test_remnant_rejects_better_looking_invalid_or_incomplete_candidates():
+    from nesting.remnant import finish_remnant
+
+    p = Project(210, 20, 2, 2, 2, [Part("r", "plate", rectangle(9, 16), 13, (0, 180))])
+    first = Placement("r", 1, 1, 2, 2, 0)
+    rows = [Placement("r", i+2, 2, 2 + 15*i, 2, 0) for i in range(12)]
+    plan = Plan(0, [first] + rows)
+    assert not validate(p, plan)
+    tight = [replace(row, x=2 + 11*i) for i, row in enumerate(rows)]
+    invalid = [
+        tight[:-1], tight[1:] + [tight[1]],
+        [replace(tight[0], angle=180)] + tight[1:],  # footprint same, lock changed
+        tight[:-1] + [replace(tight[-1], x=tight[-1].x - .01)],  # gap 1.99
+        tight[:-1] + [replace(tight[-1], sheet=1)],
+    ]
+    def attempt(candidates):
+        return finish_remnant(p, plan, (rows[0],), lambda fn, jobs: candidates, None)
+
+    assert attempt(invalid) is plan
+    accepted = attempt(invalid + [tight])
+    assert accepted.placements == [first] + tight and not validate(p, accepted)
+
+
+def test_remnant_preserves_existing_larger_cross_strip_and_ignores_partial_plans():
+    from nesting.model import Missing
+    from nesting.remnant import finish_remnant
+
+    p = Project(200, 100, 3, 2, 2, [Part("r", "plate", rectangle(10, 10), 13)])
+    first = Placement("r", 1, 1, 2, 2, 0)
+    rows = [Placement("r", i+2, 3, 2 + 15*i, 2, 0) for i in range(12)]
+    plan = Plan(0, [first] + rows)
+    tight = [replace(row, x=2+12*i) for i, row in enumerate(rows)]
+    # The top strip is larger, and has not grown. Do not claim a benefit.
+    assert finish_remnant(p, plan, (), lambda fn, jobs: [tight], None) is plan
+    partial = Plan(0, plan.placements[:-1], [Missing("r", 13, "not placed")])
+    assert finish_remnant(p, partial, (), None, None) is partial
+    assert finish_remnant(p, plan, rows, None, None) is plan
+
+
+def test_remnant_uses_rotated_bounds_and_subtracts_one_gap():
+    from nesting.remnant import _room
+
+    p = Project(100, 50, 2, 3, 2.01, [Part("t", "tab", rectangle(44, 13.25))])
+    row = Placement("t", 1, 2, 3, 3, 90)
+    assert _room(p, p.by_id(), [row]) == (7874 * 4400, 7874)
+
+
 @pytest.mark.parametrize("method", ["shake", "lp"])
 def test_moving_frame_keeps_nested_child_and_margin_lock(method):
     from nesting.compaction import shake_sheet

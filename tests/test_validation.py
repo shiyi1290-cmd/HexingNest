@@ -198,6 +198,31 @@ def test_hole_nesting_validation_toggle_and_clearance():
     assert validate(replace(project, parts=[frame, inner, square]), nested) == []
 
 
+@pytest.mark.parametrize("change", [
+    {"width": 100_001}, {"height": 1e308}, {"gap": 100_001}, {"margin": 100_001},
+    {"sheets": 100_001}, {"assets": {"../evil.png": b"x"}},
+])
+def test_project_extreme_limits_and_unsafe_asset_names_rejected(change):
+    assert validate_input(Project(**change))
+
+
+@pytest.mark.parametrize("asset_name", ["../evil.png", "a/b.png", "a\\b.png", ".."])
+def test_part_unsafe_asset_name_and_extreme_bounds_rejected(asset_name):
+    part = Part("P", "极值件", rectangle(10, 10), asset=asset_name, angles=(0,))
+    assert validate_input(Project(parts=[part], assets={asset_name: b"x"}))
+
+    over_qty = Part("Q", "超大数量", rectangle(10, 10), qty=100_001)
+    assert validate_input(Project(parts=[over_qty]))
+
+    over_coord = Part("C", "超大轮廓", [(0, 0), (1e308, 0), (1e308, 10), (0, 10)])
+    assert validate_input(Project(parts=[over_coord]))
+
+    project = Project(parts=[Part("R", "测试件", rectangle(10, 10))])
+    plan = Plan(0, [Placement("R", 1, 1, 1e308, 0, 0)])
+    assert validate(project, plan)
+
+
+
 @pytest.mark.parametrize("angle", [15, 37])
 @pytest.mark.parametrize("allow", [True, False])
 def test_invalid_rotated_hole_rejected_regardless_of_toggle(angle, allow):

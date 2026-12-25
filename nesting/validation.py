@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from math import isfinite
+from pathlib import Path
 
 from shapely import Polygon, STRtree
 
@@ -11,6 +12,14 @@ from .model import Plan, Project, material_polygon, world, world_holes
 # Keep all GEOS operands in hundredths of a millimetre. In particular,
 # subtracting fractional coordinates must not turn an exact 2 mm into 1.99.
 _SCALE = 100
+MAX_DIM_MM = 100_000.0
+MAX_COUNT = 100_000
+
+
+def valid_asset_name(name) -> bool:
+    return (isinstance(name, str) and 0 < len(name) <= 255
+            and "/" not in name and "\\" not in name and "\x00" not in name
+            and name not in (".", "..") and Path(name).name == name)
 
 
 def _on_grid(value):
@@ -33,6 +42,8 @@ def validate_input(project: Project) -> list[str]:
         errors.append("孔内套料选项必须是布尔值。")
     if not _positive_count(project.sheets):
         errors.append("可用板材张数必须是正整数。")
+    elif project.sheets > MAX_COUNT:
+        errors.append(f"可用板材张数不能超过 {MAX_COUNT} 张。")
     if not all(_on_grid(v) for v in (project.width, project.height,
                                     project.gap, project.margin)):
         errors.append("板材尺寸、边距和件距须为有效数值，精度为 0.01 mm。")
@@ -42,6 +53,11 @@ def validate_input(project: Project) -> list[str]:
         errors.append("边距和件距不得小于 0。")
     elif 2 * project.margin >= min(project.width, project.height):
         errors.append("边距过大，板材没有可用区域。")
+    elif max(project.width, project.height, project.gap, project.margin) > MAX_DIM_MM:
+        errors.append(f"板材尺寸、边距和件距不能超过 {int(MAX_DIM_MM)} mm。")
+
+    if any(not valid_asset_name(name) for name in project.assets):
+        errors.append("工程素材名称无效，禁止包含路径分隔符或特殊字符。")
 
     seen = set()
     for part in project.parts:
@@ -52,12 +68,16 @@ def validate_input(project: Project) -> list[str]:
             seen.add(part.uid)
         if not _positive_count(part.qty):
             errors.append(f"{label}：数量必须是正整数。")
+        elif part.qty > MAX_COUNT:
+            errors.append(f"{label}：数量不能超过 {MAX_COUNT} 件。")
         allowed = (0, 90, 180, 270) if part.asset else range(360)
         if (not part.angles or any(type(a) is not int or a not in allowed for a in part.angles)
                 or len(set(part.angles)) != len(part.angles)):
             choices = "0°、90°、180°、270°" if part.asset else "0°–359° 整数角度"
             errors.append(f"{label}：请至少选择一个旋转角度（{choices}），且不可重复。")
-        if part.asset and not project.assets.get(part.asset):
+        if part.asset and not valid_asset_name(part.asset):
+            errors.append(f"{label}：素材名称无效，禁止包含路径分隔符或特殊字符。")
+        elif part.asset and not project.assets.get(part.asset):
             errors.append(f"{label}：缺少图片素材 {part.asset}。")
         if part.asset and part.fit not in ("contain", "cover"):
             errors.append(f"{label}：图片需要选择留白或裁切。")
@@ -68,6 +88,9 @@ def validate_input(project: Project) -> list[str]:
                or not all(_on_grid(v) for v in p) for p in part.points):
             errors.append(f"{label}：轮廓坐标无效或不在 0.01 mm 网格上。")
             continue
+        if any(max(abs(p[0]), abs(p[1])) > MAX_DIM_MM for p in part.points):
+            errors.append(f"{label}：轮廓坐标超出允许范围（最大 {int(MAX_DIM_MM)} mm）。")
+            continue
         shape = _polygon(part.points)
         if not shape.is_valid or shape.area <= 0:
             errors.append(f"{label}：轮廓自交或塌缩，请检查原图。")
@@ -77,6 +100,9 @@ def validate_input(project: Project) -> list[str]:
             if part.asset or any(len(r)<3 or any(len(p)!=2 or not all(_on_grid(v) for v in p)
                                                  for p in r) for r in part.holes):
                 errors.append(f"{label}：孔轮廓坐标无效或位图中存在孔。")
+                continue
+            if any(max(abs(p[0]), abs(p[1])) > MAX_DIM_MM for r in part.holes for p in r):
+                errors.append(f"{label}：内孔坐标超出允许范围（最大 {int(MAX_DIM_MM)} mm）。")
                 continue
             holes = [_polygon(r) for r in part.holes]
             if (any(not h.is_valid or h.area<=0 or not shape.contains_properly(h) for h in holes)
@@ -166,6 +192,9 @@ def validate(project: Project, plan: Plan) -> list[str]:
                 continue
             if not _on_grid(item.x) or not _on_grid(item.y):
                 errors.append(f"{label}：摆放坐标无效或不在 0.01 mm 网格上。")
+                continue
+            if max(abs(item.x), abs(item.y)) > MAX_DIM_MM:
+                errors.append(f"{label}：摆放坐标超出允许范围（最大 {int(MAX_DIM_MM)} mm）。")
                 continue
             try:
                 full_shape = material_polygon(part, item, allow_holes=True, scale=_SCALE)

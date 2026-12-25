@@ -94,6 +94,12 @@ def run_job(folder):
             dense._FORCE_SERIAL = True
         data = json.loads((root / "input.json").read_text(encoding="utf-8"))
         project = project_from(data["project"])
+        # Older senders keep photo names in this geometry-only protocol.
+        # Match the Web submission on the worker copy; the caller validates
+        # the returned plan against the original project, including its assets.
+        for part in project.parts:
+            if part.asset:
+                part.asset = ""
         fixed = [Placement(**p) for p in data["fixed"]]
         def progress(trial, total, done, count):
             (root/"progress.txt").write_text(f"{trial} {total} {done} {count}",encoding="ascii")

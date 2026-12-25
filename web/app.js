@@ -289,11 +289,16 @@ function openShortcutsModal() {
       <div class="shortcut-row"><span>旋转选中件至下一允许角度</span><kbd class="kbd">R</kbd></div>
       <div class="shortcut-row"><span>锁定 / 解锁选中件</span><kbd class="kbd">L</kbd></div>
       <div class="shortcut-row"><span>板材适应画布视图</span><kbd class="kbd">F</kbd></div>
-      <div class="shortcut-row"><span>取消选中 / 退出测距</span><kbd class="kbd">Esc</kbd></div>
+      <div class="shortcut-row"><span>取消拖动 / 取消选中 / 退出测距</span><kbd class="kbd">Esc</kbd></div>
+      <div class="shortcut-row"><span>搜索名称、编号、尺寸（回车定位）</span><kbd class="kbd">/</kbd></div>
+      <div class="shortcut-row"><span>放大选中件</span><kbd class="kbd">Z / 双击零件</kbd></div>
+      <div class="shortcut-row"><span>上一张 / 下一张实际用板</span><kbd class="kbd">PgUp / PgDn</kbd></div>
       <div class="shortcut-row"><span>光标中心无级缩放</span><kbd class="kbd">鼠标滚轮</kbd></div>
       <div class="shortcut-row"><span>平移画布</span><kbd class="kbd">空白拖拽 / Space</kbd></div>
       <div class="shortcut-row"><span>零件位置微调（0.5mm 步进）</span><kbd class="kbd">左键拖拽零件</kbd></div>
       <div class="shortcut-row"><span>高精度微调（0.1mm 步进）</span><kbd class="kbd">Shift + 拖拽</kbd></div>
+      <div class="shortcut-row"><span>沿水平或垂直方向移动，不吸附</span><kbd class="kbd">Ctrl + 拖拽</kbd></div>
+      <div class="shortcut-row"><span>临时关闭自动贴合</span><kbd class="kbd">Alt + 拖拽</kbd></div>
     </div>
     <div class="help-cards">
       <div class="help-card">
@@ -311,7 +316,7 @@ function openShortcutsModal() {
 }
 
 function buildTopbar() {
-  const ver = ctx.health?.version ? `v${String(ctx.health.version).split('.').slice(0, 2).join('.')}` : 'v0.6';
+  const ver = ctx.health?.version ? `v${ctx.health.version}` : 'v0.6.1';
   $('#topbar').innerHTML = `
     <div class="topbar-left">
       <a class="brand-link" href="#studio" title="合形排样 · 二维排样优化工作室">

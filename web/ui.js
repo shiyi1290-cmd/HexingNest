@@ -239,14 +239,23 @@ export function formatAngles(angles) {
 }
 
 export function parseAnglesText(str) {
-  const raw = String(str || '').trim();
+  const raw = String(str ?? '').trim();
   if (!raw) return [0, 90, 180, 270];
-  const nums = raw.split(/[\s,，、/°]+/)
-    .filter(Boolean)
-    .map(v => Number(v))
-    .filter(v => Number.isInteger(v) && v >= 0 && v < 360);
-  const uniq = Array.from(new Set(nums)).sort((a, b) => a - b);
-  return uniq.length ? uniq : [0];
+  const tokens = raw.split(/[\s,，、/°]+/).filter(Boolean);
+  if (!tokens.length) {
+    throw new Error('请输入至少一个 0–359 之间的整数旋转角度。');
+  }
+  const nums = tokens.map(tok => {
+    if (!/^\d+$/.test(tok)) {
+      throw new Error(`无效的旋转角度「${tok}」：请输入 0–359 之间的整数角度（逗号分隔）。`);
+    }
+    const n = Number(tok);
+    if (!Number.isInteger(n) || n < 0 || n >= 360) {
+      throw new Error(`无效的旋转角度「${tok}」：请输入 0–359 之间的整数角度（逗号分隔）。`);
+    }
+    return n;
+  });
+  return Array.from(new Set(nums)).sort((a, b) => a - b);
 }
 
 export const iconButton = (action, glyph, text, cls = '', attr = '') =>

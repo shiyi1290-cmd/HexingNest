@@ -20,6 +20,7 @@ from PIL import Image, ImageOps
 from shapely import Polygon, STRtree
 
 from .model import Part, Project, Plan, Placement, normalize, world, world_holes
+from .validation import MAX_DIM_MM
 
 
 class NeedSize(ValueError):
@@ -50,6 +51,15 @@ _UNIT_TO_MM = {
 }
 
 
+_MAX_RAW_COORD = 1e12
+_MAX_SVG_DEPTH = 128
+
+
+def _check_finite_point(x: float, y: float, message: str = "轮廓坐标无效或超出允许范围") -> None:
+    if not (math.isfinite(x) and math.isfinite(y)) or max(abs(x), abs(y)) > _MAX_RAW_COORD:
+        raise DrawingImportError(message)
+
+
 def _asset_key(path: Path) -> str:
     """每次导入产生独立键，避免同名文件合并工程时互相覆盖。"""
     return f"{path.stem}-{uuid.uuid4().hex[:8]}{path.suffix.lower()}"
@@ -57,7 +67,12 @@ def _asset_key(path: Path) -> str:
 
 def _new_part(name: str, points: Sequence[tuple[float, float]], *, qty: int = 1,
               angles: Sequence[int] = (0, 90, 180, 270), asset: str = "", fit: str = "contain") -> Part:
-    pts = normalize([(float(x), float(y)) for x, y in points])
+    raw = [(float(x), float(y)) for x, y in points]
+    for x, y in raw:
+        _check_finite_point(x, y, f"轮廓“{name}”坐标无效或超出允许范围")
+    pts = normalize(raw)
+    if pts and (max(x for x, _ in pts) > MAX_DIM_MM or max(y for _, y in pts) > MAX_DIM_MM):
+        raise DrawingImportError(f"轮廓“{name}”尺寸超过允许上限（{int(MAX_DIM_MM)} mm），请核对图纸单位。")
     if len(pts) < 3 or not Polygon(pts).is_valid or len(set(pts)) != len(pts):
         raise DrawingImportError(f"轮廓“{name}”自交、重复或在 0.01 mm 网格上塌缩")
     return Part(uuid.uuid4().hex[:10], name, pts, qty, tuple(angles), asset, fit)
@@ -174,7 +189,10 @@ def _parse_length(value: str | None, *, default_unit: str | None = None) -> floa
     factor = _UNIT_TO_MM.get(unit)
     if factor is None:
         raise DrawingImportError(f"不支持的尺寸单位“{unit}”")
-    return number * factor
+    result = number * factor
+    if not math.isfinite(result) or abs(result) > MAX_DIM_MM:
+        raise DrawingImportError(f"尺寸“{value}”超出允许范围")
+    return result
 
 
 def _parse_viewbox(value: str | None) -> tuple[float, float, float, float] | None:
@@ -184,8 +202,9 @@ def _parse_viewbox(value: str | None) -> tuple[float, float, float, float] | Non
         nums = [float(v) for v in re.split(r"[ ,]+", value.strip()) if v]
     except ValueError as exc:
         raise DrawingImportError("SVG viewBox 无法解析") from exc
-    if len(nums) != 4 or nums[2] <= 0 or nums[3] <= 0:
-        raise DrawingImportError("SVG viewBox 必须包含正的宽度和高度")
+    if (len(nums) != 4 or not all(math.isfinite(v) for v in nums)
+            or max(abs(v) for v in nums) > _MAX_RAW_COORD or nums[2] <= 0 or nums[3] <= 0):
+        raise DrawingImportError("SVG viewBox 必须包含有限且为正的宽度和高度")
     return tuple(nums)  # type: ignore[return-value]
 
 
@@ -196,7 +215,7 @@ def _local(tag: str) -> str:
 def _matrix_mul(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
     a0, a1, a2, a3, a4, a5 = a
     b0, b1, b2, b3, b4, b5 = b
-    return (
+    result = (
         a0 * b0 + a2 * b1,
         a1 * b0 + a3 * b1,
         a0 * b2 + a2 * b3,
@@ -204,6 +223,9 @@ def _matrix_mul(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]
         a0 * b4 + a2 * b5 + a4,
         a1 * b4 + a3 * b5 + a5,
     )
+    if not all(math.isfinite(v) for v in result):
+        raise DrawingImportError("SVG 变换矩阵数值溢出")
+    return result
 
 
 def _transform(text: str | None) -> tuple[float, ...]:
@@ -216,6 +238,8 @@ def _transform(text: str | None) -> tuple[float, ...]:
             args = [float(v) for v in re.split(r"[ ,]+", args_text.strip()) if v]
         except ValueError as exc:
             raise DrawingImportError(f"SVG 变换“{name}”参数错误") from exc
+        if not all(math.isfinite(v) for v in args):
+            raise DrawingImportError(f"SVG 变换“{name}”参数无效")
         lname = name.lower()
         if lname == "translate" and len(args) in (1, 2):
             t = (1, 0, 0, 1, args[0], args[1] if len(args) == 2 else 0)
@@ -272,7 +296,9 @@ def _path_points(data: str, cursor=(0.,0.)) -> list[tuple[float, float]]:
             if i + 1 >= len(tokens) or re.fullmatch(r"[A-Za-z]", tokens[i]) or re.fullmatch(r"[A-Za-z]", tokens[i + 1]):
                 raise DrawingImportError("SVG path 坐标不完整")
             x, y = float(tokens[i]), float(tokens[i + 1]); i += 2
+            _check_finite_point(x, y, "SVG path 坐标无效或超出允许范围")
             if relative: x += cur[0]; y += cur[1]
+            _check_finite_point(x, y, "SVG path 坐标无效或超出允许范围")
             cur = (x, y)
             if lower == "m" and start is None:
                 start = cur; out.append(cur); cmd = "l" if relative else "L"
@@ -280,10 +306,18 @@ def _path_points(data: str, cursor=(0.,0.)) -> list[tuple[float, float]]:
                 out.append(cur)
         elif lower == "h":
             if i >= len(tokens) or re.fullmatch(r"[A-Za-z]", tokens[i]): raise DrawingImportError("SVG H 坐标不完整")
-            x = float(tokens[i]); i += 1; x += cur[0] if relative else 0; cur = (x, cur[1]); out.append(cur)
+            x = float(tokens[i]); i += 1
+            _check_finite_point(x, cur[1], "SVG path 坐标无效或超出允许范围")
+            x += cur[0] if relative else 0
+            _check_finite_point(x, cur[1], "SVG path 坐标无效或超出允许范围")
+            cur = (x, cur[1]); out.append(cur)
         elif lower == "v":
             if i >= len(tokens) or re.fullmatch(r"[A-Za-z]", tokens[i]): raise DrawingImportError("SVG V 坐标不完整")
-            y = float(tokens[i]); i += 1; y += cur[1] if relative else 0; cur = (cur[0], y); out.append(cur)
+            y = float(tokens[i]); i += 1
+            _check_finite_point(cur[0], y, "SVG path 坐标无效或超出允许范围")
+            y += cur[1] if relative else 0
+            _check_finite_point(cur[0], y, "SVG path 坐标无效或超出允许范围")
+            cur = (cur[0], y); out.append(cur)
         elif lower == "z":
             # Z 在上方处理并仅在下一个命令出现前保持闭合状态。
             if start is not None: cur = start
@@ -322,7 +356,9 @@ def _svg_path(node):
 
 def _svg_shapes(root: ET.Element, scale: float):
     shapes = []
-    def walk(node: ET.Element, parent_matrix: tuple[float, ...]):
+    def walk(node: ET.Element, parent_matrix: tuple[float, ...], depth: int = 0):
+        if depth > _MAX_SVG_DEPTH:
+            raise DrawingImportError("SVG 元素嵌套层级过深，请先拍平分组。")
         matrix = _matrix_mul(parent_matrix, _transform(node.get("transform")))
         tag = _local(node.tag)
         if tag in {"defs","title","desc","metadata","style","namedview"}:
@@ -342,16 +378,25 @@ def _svg_shapes(root: ET.Element, scale: float):
                 if match.group(2) == "%":
                     raise NeedSize("SVG 矩形使用百分比尺寸，请补充实际尺寸")
                 if not match.group(2):
-                    return float(match.group(1))
-                return float(_parse_length(text, default_unit="px") or 0.0) / scale
+                    num = float(match.group(1))
+                    if not math.isfinite(num) or abs(num) > _MAX_RAW_COORD:
+                        raise DrawingImportError(f"SVG 矩形尺寸“{value}”超出允许范围")
+                    return num
+                val = float(_parse_length(text, default_unit="px") or 0.0) / scale
+                if not math.isfinite(val) or abs(val) > _MAX_RAW_COORD:
+                    raise DrawingImportError(f"SVG 矩形尺寸“{value}”超出允许范围")
+                return val
             x = user_length(node.get("x")); y = user_length(node.get("y"))
             w = user_length(node.get("width")); h = user_length(node.get("height"))
             if not w or not h or w <= 0 or h <= 0: raise DrawingImportError("SVG 矩形尺寸必须为正")
+            _check_finite_point(x + w, y + h, "SVG 矩形坐标超出允许范围")
             pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
         elif tag in ("polygon", "polyline"):
             values = re.findall(rf"{_NUM}", node.get("points", ""))
             if len(values) < 6 or len(values) % 2: raise DrawingImportError("SVG 多边形点列不完整")
             pts = [(float(values[i]), float(values[i + 1])) for i in range(0, len(values), 2)]
+            for px, py in pts:
+                _check_finite_point(px, py, "SVG 多边形坐标无效或超出允许范围")
             if tag == "polyline" and math.dist(pts[0], pts[-1]) > 1e-8: raise DrawingImportError("SVG 折线必须首尾闭合")
             if tag == "polyline": pts = pts[:-1]
         elif tag == "path":
@@ -362,9 +407,15 @@ def _svg_shapes(root: ET.Element, scale: float):
             # Transform in SVG user space first, including translations. A
             # group at x=10 in a 2 mm/unit document is translated by 20 mm.
             def transform(points):
-                return [(x*scale,y*scale) for x,y in (_apply(pt,matrix) for pt in points)]
+                out = []
+                for pt in points:
+                    tx, ty = _apply(pt, matrix)
+                    tx, ty = tx * scale, ty * scale
+                    _check_finite_point(tx, ty, "SVG 轮廓坐标无效或超出允许范围")
+                    out.append((tx, ty))
+                return out
             shapes.append((node.get("id") or tag,transform(pts),[transform(ring) for ring in holes]))
-        for child in list(node): walk(child, matrix)
+        for child in list(node): walk(child, matrix, depth + 1)
     walk(root, (1, 0, 0, 1, 0, 0))
     return shapes
 
@@ -407,14 +458,23 @@ def _svg_import(path: Path, size: tuple[float, float] | None, fit: str):
         all_pts = [p for _,pts,_ in base_shapes for p in pts]
         bw = max(x for x, _ in all_pts) - min(x for x, _ in all_pts)
         bh = max(y for _, y in all_pts) - min(y for _, y in all_pts)
-        if bw <= 0 or bh <= 0:
+        if not math.isfinite(bw) or not math.isfinite(bh) or bw <= 0 or bh <= 0:
             raise DrawingImportError("SVG 轮廓尺寸无效")
         if size is None:
             raise NeedSize("SVG 没有实际尺寸，请补充宽度和高度", bw / bh)
         scale = min(size[0] / bw, size[1] / bh) if fit == "contain" else max(size[0] / bw, size[1] / bh)
+        if not math.isfinite(scale) or scale <= 0:
+            raise DrawingImportError("SVG 缩放比例无效")
         def resize(points):
-            return [(x*scale,y*scale) for x,y in points]
+            out = []
+            for x, y in points:
+                sx, sy = x * scale, y * scale
+                _check_finite_point(sx, sy, "SVG 轮廓坐标无效或超出允许范围")
+                out.append((sx, sy))
+            return out
         shapes = [(name,resize(pts),[resize(r) for r in holes]) for name,pts,holes in base_shapes]
+    if not math.isfinite(scale) or scale <= 0:
+        raise DrawingImportError("SVG 缩放比例无效")
     if shapes is None:
         shapes = _svg_shapes(root, scale)
     if not shapes: raise DrawingImportError("SVG 中没有支持的矩形、多边形或闭合直线路径")
@@ -527,25 +587,33 @@ def _read_dxf_entity(entity,index):
         raise DrawingImportError(f"{label} 暂不支持。请先展开块并移除标注和辅助线。")
     attrs = entity.dxf
     nx,ny,nz = attrs.get("extrusion",(0,0,1))
-    if (max(abs(nx),abs(ny),abs(abs(nz)-1))>1e-9 or abs(attrs.get("thickness",0))>1e-9):
+    thickness = attrs.get("thickness",0)
+    if (not all(math.isfinite(v) for v in (nx,ny,nz,thickness))
+            or max(abs(nx),abs(ny),abs(abs(nz)-1))>1e-9 or abs(thickness)>1e-9):
         raise DrawingImportError(f"{label} 带有非标准法向或挤出厚度，请先转换为二维图。")
     # For the two planar OCS bases, -Z reverses X and the sense of an arc.
     # LINE endpoints, unlike OCS vertices, are already in world coordinates.
     sign = -1 if nz<0 and typ!="LINE" else 1
     def xy(point):
+        if not all(math.isfinite(float(v)) for v in point):
+            raise DrawingImportError(f"{label} 坐标无效。")
         if len(point)>2 and abs(point[2])>1e-9:
             raise DrawingImportError(f"{label} 不在标准 XY 平面上，请先转换为二维图。")
-        return sign*float(point[0]),float(point[1])
+        x, y = sign*float(point[0]), float(point[1])
+        _check_finite_point(x, y, f"{label} 坐标超出允许范围。")
+        return x, y
     if typ=="LINE":
         return False,[_Edge(xy(attrs.start),xy(attrs.end))]
     if typ in ("ARC","CIRCLE"):
         c = xy(attrs.center)
-        r = attrs.radius
-        if r<=0:
-            raise DrawingImportError(f"{label} 半径必须为正。")
+        r = float(attrs.radius)
+        if not math.isfinite(r) or r<=0 or r>_MAX_RAW_COORD:
+            raise DrawingImportError(f"{label} 半径无效或超出允许范围。")
         if typ=="CIRCLE":
             point = c[0]+r,c[1]
             return True,[_Edge(point,point,c,math.tau)]
+        if not (math.isfinite(attrs.start_angle) and math.isfinite(attrs.end_angle)):
+            raise DrawingImportError(f"{label} 的圆弧角度无效。")
         angle = attrs.end_angle-attrs.start_angle
         if abs(angle)<1e-12 or abs(angle)>360+1e-9:
             raise DrawingImportError(f"{label} 的圆弧角度无效。")
@@ -555,18 +623,30 @@ def _read_dxf_entity(entity,index):
             return c[0]+sign*r*math.cos(a),c[1]+r*math.sin(a)
         return sweep==math.tau,[_Edge(arc_point(attrs.start_angle),arc_point(attrs.end_angle),c,sign*sweep)]
     if typ=="LWPOLYLINE":
-        if abs(attrs.get("elevation",0))>1e-9:
+        elevation = attrs.get("elevation",0)
+        if not math.isfinite(elevation) or abs(elevation)>1e-9:
             raise DrawingImportError(f"{label} 不在标准 XY 平面上。")
         if not entity.closed:
             raise DrawingImportError(f"{label} 多段线未闭合。")
-        vertices = [((sign*float(x),float(y)),sign*float(b)) for x,y,b in entity.get_points("xyb")]
+        vertices = []
+        for x,y,b in entity.get_points("xyb"):
+            px, py = xy((x, y))
+            bulge = float(b)
+            if not math.isfinite(bulge) or abs(bulge)>_MAX_RAW_COORD:
+                raise DrawingImportError(f"{label} 圆弧凸度无效或超出允许范围。")
+            vertices.append(((px, py), sign*bulge))
     else:
         if not entity.is_2d_polyline or attrs.flags & 6:
             raise DrawingImportError(f"{label} 并非标准二维多段线。")
         xy(attrs.get("elevation",(0,0,0)))
         if not entity.is_closed:
             raise DrawingImportError(f"{label} 多段线未闭合。")
-        vertices = [(xy(v.dxf.location),sign*v.dxf.get("bulge",0.)) for v in entity.vertices]
+        vertices = []
+        for v in entity.vertices:
+            bulge = float(v.dxf.get("bulge",0.))
+            if not math.isfinite(bulge) or abs(bulge)>_MAX_RAW_COORD:
+                raise DrawingImportError(f"{label} 圆弧凸度无效或超出允许范围。")
+            vertices.append((xy(v.dxf.location), sign*bulge))
     if len(vertices)>1 and vertices[0][0]==vertices[-1][0]:
         vertices.pop()
     if len(vertices)<2:
@@ -580,9 +660,13 @@ def _snap_chain(index,edges,scale):
     for edge in edges:
         before = len(points)
         for x,y in _arc_points(edge,scale):
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise DrawingImportError("DXF 轮廓坐标无效或超出允许范围，请核对图纸单位和尺寸。")
+            sx, sy = x * scale, y * scale
+            _check_finite_point(sx, sy, "DXF 轮廓坐标无效或超出允许范围，请核对图纸单位和尺寸。")
             # Snap connected LINE/ARC endpoints in the same world grid before
             # joining them. The inner rounding removes only binary round-off.
-            pt = (round(round(x*scale*100,8))/100,round(round(y*scale*100,8))/100)
+            pt = (round(round(sx*100,8))/100,round(round(sy*100,8))/100)
             if not points or points[-1]!=pt:
                 points.append(pt)
         if len(points)<=max(1,before):
@@ -638,7 +722,7 @@ def _dxf_import(path: Path, size: tuple[float, float] | None, fit: str):
         pts = [p for _,edges in traces for edge in edges for p in _arc_points(edge,None)]
         w = max(x for x,_ in pts)-min(x for x,_ in pts)
         h = max(y for _,y in pts)-min(y for _,y in pts)
-        if min(w,h)<=0:
+        if not (math.isfinite(w) and math.isfinite(h)) or min(w,h)<=0:
             raise DrawingImportError("DXF 轮廓宽度或高度为零，请检查是否闭合。")
         if size is None:
             raise NeedSize("DXF 未指定可识别单位，请补充图纸实际宽度和高度",w/h)
@@ -696,7 +780,9 @@ def _image_import(path: Path, size: tuple[float, float] | None, fit: str):
     if size is None:
         if physical is None: raise NeedSize("图片缺少 DPI，请补充成品宽度和高度", ratio)
         size = physical
-    if len(size) != 2 or size[0] <= 0 or size[1] <= 0: raise DrawingImportError("图片实际尺寸必须为正")
+    if (len(size) != 2 or not all(math.isfinite(v) for v in size)
+            or size[0] <= 0 or size[1] <= 0 or max(size) > MAX_DIM_MM):
+        raise DrawingImportError(f"图片实际尺寸必须大于 0 且不超过 {int(MAX_DIM_MM)} mm")
     key = _asset_key(path)
     assets = {key: path.read_bytes()}
     part = _new_part(path.stem, [(0, 0), (size[0], 0), (size[0], size[1]), (0, size[1])], angles=(0,), asset=key, fit=fit)

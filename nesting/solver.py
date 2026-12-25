@@ -10,7 +10,9 @@ from dataclasses import dataclass, field, replace
 from math import ceil, hypot, isqrt, isfinite
 from shapely import Polygon, STRtree
 
-from .model import Part, Project, Plan, Placement, Missing, oriented, world, oriented_contours, material_polygon
+from .model import Part, Project, Plan, Placement, Missing, oriented, world, oriented_contours, material_polygon, rectangle
+from .patterns import Cell, repeat_cells
+from .validation import validate
 
 
 def grid(value):
@@ -247,6 +249,20 @@ class Stock:
         increment = area(union(self.box,(x,y,x+pose.w,t)))-area(self.box)
         return (x,-t,increment,pose.angle) if column_first else (increment,x,-t,pose.angle)
 
+    def short_side_fit(self, choices):
+        """Keep larger free rectangles available for later families."""
+        best = result = None
+        for left, bottom, right, top in self.free:
+            for pose in choices:
+                dx = right - left - pose.w
+                dy = top - bottom - pose.h
+                if dx < 0 or dy < 0:
+                    continue
+                key = min(dx, dy), max(dx, dy), left, -top, pose.angle
+                if best is None or key < best:
+                    best, result = key, (pose, left, top - pose.h)
+        return result
+
     def find(self, choices, rectangles, column_first, seed, bottom_first):
         left,bottom,right,top = self.bounds
         if not self.box:
@@ -281,6 +297,7 @@ def score(project, plan):
     parts = project.by_id()
     boxes = {}
     dimensions = {}
+    areas = {}
     net = 0.
     for p in plan.placements:
         part = parts[p.uid]
@@ -291,7 +308,9 @@ def score(project, plan):
         w, h = dimensions[key]
         box = grid(p.x),grid(p.y),grid(p.x+w),grid(p.y+h)
         boxes[p.sheet] = union(boxes.get(p.sheet),box)
-        net += part.area
+        if p.uid not in areas:
+            areas[p.uid] = part.area
+        net += areas[p.uid]
     waste = sum(map(area,boxes.values()))/10000-net
     return len(plan.unplaced),len(boxes),round(waste,5)
 
@@ -336,7 +355,7 @@ def check_locks(project, fixed):
     return recorded
 
 
-def solve(project: Project, fixed=None, progress=None) -> Plan:
+def _solve_core(project: Project, fixed, progress=None) -> Plan:
     # Full vertex cross-products grow too quickly for industrial batches.
     # Keep the specialized rectangle path for homogeneous photo orders.
     dense_batch = (project.count >= 18 or any(len(p.points)>35 for p in project.parts)) and (
@@ -345,7 +364,6 @@ def solve(project: Project, fixed=None, progress=None) -> Plan:
             or any(a % 90 for p in project.parts for a in p.angles)):
         from .dense import solve_dense
         return solve_dense(project,fixed,progress)
-    fixed = tuple(fixed or ())
     pinned = check_locks(project,fixed)
     g,m = grid(project.gap),grid(project.margin)
     bounds = m,m,grid(project.width)-m,grid(project.height)-m
@@ -366,7 +384,7 @@ def solve(project: Project, fixed=None, progress=None) -> Plan:
                 instances.append((part,copy))
             else:
                 invalid.append(Missing(part.uid,copy,"单件尺寸超限"))
-    def pack(order, column_first, seed, bottom_first):
+    def pack(order, column_first, seed, bottom_first, *, tight=False):
         stocks = {}
         def add(i):
             stocks[i] = Stock(bounds,g,free=[bounds])
@@ -378,21 +396,32 @@ def solve(project: Project, fixed=None, progress=None) -> Plan:
             pose = poses(replace(part,angles=(p.angle,)))[0]
             board.push(part,p.copy,p.sheet,pose,grid(p.x),grid(p.y),rectangles,True)
         missing = list(invalid)
+        opened = list(stocks)
+        unused = (i for i in range(1, project.sheets + 1) if i not in stocks)
+        start = 0
+        previous = None
         for part,copy in order:
             options = choices[part.uid]
-            for i,board in stocks.items():
-                result = board.find(options,rectangles,column_first,seed,bottom_first)
+            # Earlier failed boards are unchanged while processing consecutive
+            # copies of one part. Start from the first board still in play.
+            if part is not previous:
+                start = 0
+                previous = part
+            while True:
+                if start == len(opened):
+                    if len(opened) == project.sheets:
+                        missing.append(Missing(part.uid, copy, "搜索范围内未找到可用位置"))
+                        break
+                    opened.append(next(unused))
+                    add(opened[-1])
+                i = opened[start]
+                board = stocks[i]
+                result = (board.short_side_fit(options) if tight else
+                          board.find(options, rectangles, column_first, seed, bottom_first))
                 if result:
+                    board.push(part, copy, i, *result, rectangles)
                     break
-            else:
-                if len(stocks)==project.sheets:
-                    missing.append(Missing(part.uid,copy,"搜索范围内未找到可用位置"))
-                    continue
-                i = next(n for n in range(1,project.sheets+1) if n not in stocks)
-                board = add(i)
-                result = board.find(options,rectangles,column_first,seed,bottom_first)
-            pose,x,y = result
-            board.push(part,copy,i,pose,x,y,rectangles)
+                start += 1
         placed = [p for i in sorted(stocks) for p in stocks[i].finish()]
         return Plan(project.revision,placed,missing)
 
@@ -436,4 +465,121 @@ def solve(project: Project, fixed=None, progress=None) -> Plan:
             best = (rank,plan)
         if rank==(0,1,0.0):
             break
+    if (rectangles and len(project.parts) > 1
+            and (best[0][0] > len(invalid) or best[0][1] > 1)):
+        candidate = pack(instances, False, 0, False, tight=True)
+        if score(project, candidate)[:2] < best[0][:2]:
+            # A larger count alone must not displace more material than it adds.
+            def lost_area(plan):
+                return sum(by_id[p.uid].area for p in plan.unplaced)
+            if lost_area(candidate) <= lost_area(best[1]) and not validate(project, candidate):
+                return candidate
     return best[1]
+
+
+def _interlocks(options, width, height, gap):
+    """Find tight pairs from real slab contacts, never by mirroring a part."""
+    layouts = {}
+    for a in options:
+        # The leftmost part can be above or below its neighbour. Anchor it
+        # against each horizontal edge, then translate the pair to local (0,0).
+        for y in (0, height - a.h):
+            board = Stock((0, 0, width, height), gap, box=(0, y, a.w, y + a.h),
+                          strips=[(l, b + y, r, t + y) for l, b, r, t in a.strips])
+            for b in options:
+                for x, v in board.orthogonal(b):
+                    bottom = min(y, v)
+                    w = max(a.w, x + b.w)
+                    h = max(y + a.h, v + b.h) - bottom
+                    if w * h < a.w * a.h + b.w * b.h:
+                        layouts.setdefault((w, h), Cell(w, h, (
+                            (0, y - bottom, a.angle), (x, v - bottom, b.angle))))
+    # Keep a complementary orientation only when the actual allowed poses
+    # produced it; a 90-degree turn is not implicit in a rectangular envelope.
+    if not layouts:
+        return ()
+    w, h = min(layouts, key=lambda wh: (wh[0] * wh[1], wh[0]))
+    if w != h and (h, w) in layouts:
+        return layouts[w, h], layouts[h, w]
+    return (layouts[w, h],)
+
+
+def _pattern_plan(project, bounds, gap):
+    """One extra candidate: alternate photo bands or interlock repeat parts."""
+    left, bottom, right, top = bounds
+    width, height = right - left, top - bottom
+    single = len(project.parts) == 1
+    pairs = {}
+    parts = []
+    names = set(project.by_id())
+    for part in project.parts:
+        if part.qty < 2:
+            parts.append(part)
+            continue
+        options = [o for o in poses(part) if o.w <= width and o.h <= height]
+        if not options or any(not o.strips or len(o.strips) > 8 for o in options):
+            parts.append(part)
+            continue
+        if all(len(o.strips) == 1 for o in options):
+            if single and len(options) == 2:
+                cells = [Cell(o.w, o.h, ((0, 0, o.angle),)) for o in options]
+                return repeat_cells(project, part, cells, bounds, gap)
+            parts.append(part)
+            continue
+        cells = _interlocks(options, width, height, gap)
+        if not cells:
+            parts.append(part)
+            continue
+        if single:
+            return repeat_cells(project, part, cells, bounds, gap)
+
+        # In small mixed jobs, pack the pair as a conservative block. Keep
+        # copy 1 free for odd quantities. No temporary ID leaves this search.
+        uid = part.uid + ":pair"
+        while uid in names:
+            uid += ":pair"
+        names.add(uid)
+        cell = cells[0]
+        pairs[uid] = part, cell
+        parts.append(Part(uid, part.name, rectangle(cell.width / 100, cell.height / 100),
+                          part.qty // 2, (0,)))
+        if part.qty % 2:
+            parts.append(replace(part, qty=1))
+    if not pairs:
+        return None
+    packed = _solve_core(replace(project, parts=parts), ())
+    if packed.unplaced:
+        return None
+    result = Plan(project.revision)
+    for p in packed.placements:
+        if p.uid not in pairs:
+            result.placements.append(p)
+            continue
+        part, cell = pairs[p.uid]
+        first = 2 * p.copy - 1 + part.qty % 2
+        result.placements.extend(cell.expand(part.uid, first, p.sheet, grid(p.x), grid(p.y)))
+    return result
+
+
+def solve(project: Project, fixed=None, progress=None) -> Plan:
+    fixed = tuple(fixed or ())
+    original = _solve_core(project, fixed, progress)
+    # The additional contact search only handles simple orthogonal contours.
+    if ((len(project.parts) > 1 and project.count >= 18)
+            or not any(p.qty >= 2 for p in project.parts)
+            or any(p.holes or len(p.points) > 16 or any(a % 90 for a in p.angles)
+                   or any(x != u and y != v for (x, y), (u, v) in zip(p.points, p.points[1:] + p.points[:1]))
+                   for p in project.parts)):
+        return original
+    m = grid(project.margin)
+    bounds = m, m, grid(project.width) - m, grid(project.height) - m
+    candidate = _pattern_plan(project, bounds, grid(project.gap))
+    if candidate is None or score(project, candidate) >= score(project, original):
+        return original
+    # A fresh pattern can respect an existing lock, but only with the same
+    # instance, sheet, origin AND angle, not just the same footprint.
+    if fixed:
+        placed = {(p.uid, p.copy): p for p in candidate.placements}
+        if any(placed.get((p.uid, p.copy)) != p for p in fixed):
+            return original
+    return original if validate(project, candidate) else candidate

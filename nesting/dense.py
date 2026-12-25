@@ -23,6 +23,8 @@ from .exchange_opt import relocate_spillover_chains, single_sheet_exchange_compr
 from .hole_packer import expand_prematched, find_in_holes, prematch_holes
 from .model import Missing, Plan
 from .pocket_opt import extract_free_pockets, extract_open_bays, pocket_bitmap, try_place_in_pockets
+from .rebalance import rebalance
+from .remnant import finish_remnant, repack_edge
 from .solver import check_locks, grid, poses, score
 from .tail_opt import backfill_plan, optimize_tail, sort_instances, sort_parametric
 from .validation import validate
@@ -612,6 +614,14 @@ def _eval_lp_worker(project, tail, pinned, branch=None):
         project, tail, pinned, search.board, search.bulk, branch=branch, **_SEARCH)
 
 
+def _eval_remnant_worker(project, rows, pinned, count, scale):
+    if count:
+        rows = repack_edge(_Search(project, rows), rows, pinned, count, scale)
+        if not rows:
+            return None
+    return lp_compaction.press_right_edge(project, rows, pinned)
+
+
 def _by_sheet(plan):
     sheets = defaultdict(list)
     for pl in plan.placements:
@@ -1058,6 +1068,11 @@ def solve_dense(project, fixed, progress=None, strategies=(0, 1, 2)):
             best = tail.free_angles(best, pinned)
             if use_lp and best.placements:
                 best, _, _ = tail.lp_sheets(best, pinned)
+        if default and project.sheets > 1 and project.count >= 40:
+            best = finish_remnant(project, best, fixed, jobs.run, _eval_remnant_worker)
+            if use_lp and not free and 80 <= project.count <= 600:
+                fine = _Profile((.35, -.90), "footprint", 10, scale=1100, fill_sheet=True)
+                best = rebalance(project, best, fixed, jobs.run, _Search, _SHEET_PROFILES[3], fine)
         return best
     finally:
         if pool is not None:

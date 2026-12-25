@@ -107,3 +107,29 @@ def test_unknown_dxf_units_need_calibration_and_bulge_is_not_a_line(tmp_path):
     from nesting.drawings import import_warnings
     assert part.height == 10 and len(part.points)>3
     assert "0.04 mm" in import_warnings([part],assets)[0]
+
+
+@pytest.mark.parametrize("svg_text", [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 NaN 100"><rect width="50" height="50"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect width="50" height="50" transform="rotate(NaN)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect width="50" height="50" transform="translate(inf,0)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect width="50" height="50" transform="matrix(1,0,0,1,nan,0)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect width="1e308" height="1e308"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">' + '<g>' * 1500 + '<rect width="50" height="50"/>' + '</g>' * 1500 + '</svg>',
+])
+def test_malformed_svg_raises_drawing_import_error(tmp_path, svg_text):
+    p = tmp_path / "hostile.svg"
+    p.write_text(svg_text, encoding="utf-8")
+    with pytest.raises(DrawingImportError):
+        import_file(p)
+
+
+def test_extreme_dxf_coordinate_raises_drawing_import_error(tmp_path):
+    import ezdxf
+    p = tmp_path / "huge.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    doc.modelspace().add_lwpolyline([(0, 0), (1e308, 0), (1e308, 100), (0, 100)], close=True)
+    doc.saveas(p)
+    with pytest.raises(DrawingImportError):
+        import_file(p)

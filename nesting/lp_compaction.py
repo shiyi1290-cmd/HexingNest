@@ -110,7 +110,7 @@ class _Layout:
         i, j = self.nearby(moved, gap + .1 - 1e-9)
         return moved, shift, i, j
 
-    def conflicts(self, moved, i, j, gap):
+    def conflict_mask(self, moved, i, j, gap):
         wall = j >= self.n
         a, b = moved[i], moved[j].copy()
         bad = np.zeros(len(i), dtype=bool)
@@ -120,7 +120,10 @@ class _Layout:
             bad |= sh.dwithin(a, b, gap - 1e-9)
         else:
             bad[~wall] = sh.relate_pattern(a[~wall], b[~wall], "T********")
-        return bad.any()
+        return bad
+
+    def conflicts(self, moved, i, j, gap):
+        return self.conflict_mask(moved, i, j, gap).any()
 
 
 def _touch_normal(a, b, point, wall):
@@ -263,7 +266,7 @@ class _Round:
         if self.h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
             return None
         sol = self.h.getSolution()
-        return np.array(sol.col_value[:-4]).reshape(-1, 2), np.abs(sol.row_dual)
+        return np.array(sol.col_value[:2 * self.layout.n]).reshape(-1, 2), np.abs(sol.row_dual)
 
     def duals(self, rows):
         start = 4 * self.layout.n
@@ -352,6 +355,90 @@ def lp_compact_sheet(project, sheet_placements, fixed_keys, *, max_rounds=12,
                 and _valid(project, trial)):
             candidate = trial
     return (candidate, duals) if return_duals else candidate
+
+
+def _press_step(project, layout, locked, step, vertical):
+    """Press the right edge or shrink the box, penalizing total displacement."""
+    model = _Round(project, layout, locked, step)
+    h, n = model.h, layout.n
+    if vertical is not None:
+        bottom, top = vertical
+        h.changeColBounds(2*n + 1, bottom, bottom)
+        h.changeColBounds(2*n + 3, top, top)
+        costs = [0., 0., 4.*n, 0.]
+    else:
+        # Linearized area: H*dW + W*dH. Keep every edge inside the
+        # previous envelope so pressing cannot consume a reserved strip.
+        low = layout.bounds[:, :2].min(axis=0) / 100
+        high = layout.bounds[:, 2:].max(axis=0) / 100
+        for axis in (0, 1):
+            for edge in (2*n + axis, 2*n + axis + 2):
+                h.changeColBounds(edge, low[axis], high[axis])
+        weights = model.size[::-1] * (4.*n / model.size.max())
+        costs = np.r_[-weights, weights]
+    # Sliding every part by the same amount costs at most 2*n per mm.
+    count = 2*n + 4
+    h.changeColsCost(count, np.arange(count, dtype=np.int32), np.r_[np.zeros(2*n), costs])
+    coords = np.arange(2*n, dtype=np.int32)
+    h.addVars(2*n, np.zeros(2*n), np.full(2*n, step))
+    h.changeColsCost(2*n, coords + count, np.ones(2*n))
+    cols = np.column_stack((coords, coords + count))
+    for sign in (1., -1.):
+        _rows(h, np.full(2*n, -np.inf), np.zeros(2*n), cols,
+              np.tile([sign, -1.], (2*n, 1)))
+
+    # Keep exact contacts feasible. Add rounding clearance only where the
+    # proposed grid positions actually conflict, not to all touching pairs.
+    gap = grid(project.gap)
+    i, j = layout.nearby(layout.shapes, gap + 100)
+    model.cuts(layout.shapes, np.zeros((n, 2)), i, j, 0.)
+    for _ in range(12):
+        result = model.solve()
+        if result is None:
+            return None
+        moved, shift, i, j = layout.trial(result[0], gap)
+        bad = layout.conflict_mask(moved, i, j, gap)
+        if not bad.any():
+            return moved, layout.bounds + np.tile(shift, (1, 2))
+        if not model.cuts(moved, shift, i[bad], j[bad], .015):
+            return None
+    return None
+
+
+def _press(project, items, fixed_keys, *, box, rounds):
+    """Propose translations only. The caller validates the complete plan."""
+    if highspy is None or not items:
+        return items
+    locked = np.array([_key(p) in fixed_keys for p in items])
+    if locked.all():
+        return items
+    layout = _Layout(project, items)
+    vertical = None if box else (layout.bounds[:, 1].min() / 100, layout.bounds[:, 3].max() / 100)
+
+    def objective(bounds):
+        if box:
+            return (bounds[:, 2:].max(axis=0) - bounds[:, :2].min(axis=0)).prod()
+        return bounds[:, 2].max()
+
+    step = 4.
+    for _ in range(rounds):
+        trial = _press_step(project, layout, locked, step, vertical)
+        if trial is not None and objective(trial[1]) < objective(layout.bounds):
+            layout.shapes, layout.bounds = trial
+        else:
+            step *= .5
+            if step < .1:
+                break
+    return [p if pin else replace(p, x=float(b[0])/100, y=float(b[1])/100)
+            for p, b, pin in zip(items, layout.bounds, locked)]
+
+
+def press_right_edge(project, items, fixed_keys):
+    return _press(project, items, fixed_keys, box=False, rounds=10)
+
+
+def press_box(project, items, fixed_keys):
+    return _press(project, items, fixed_keys, box=True, rounds=8)
 
 
 def _cluster(items, movable, parents, bounds, areas, duals, branch):
