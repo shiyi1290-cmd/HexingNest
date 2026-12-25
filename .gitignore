@@ -4,10 +4,7 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
-qa/*
-!qa/mixed_500/
-qa/mixed_500/*
-!qa/mixed_500/trial_0[1-5].nest
+qa/
 release/
 *.spec.bak
 /var/

@@ -10,7 +10,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("合形排样 HexingNest")]
 [assembly: AssemblyDescription("合形排样本机工作台启动器")]
-[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyVersion("0.6.1.0")]
 
 internal sealed class Options
 {

@@ -36,7 +36,8 @@ def build():
         subprocess.run([sys.executable, "-m", "PyInstaller", "--log-level", "WARN",
                         "--distpath", str(app), "--workpath", str(Path(temp) / "work"),
                         "HexingNest.spec"], check=True, cwd=ROOT)
-        subprocess.run(["pwsh", "-NoProfile", "-File", "tools/windows/build.ps1",
+        shell = shutil.which("pwsh") or "powershell.exe"
+        subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", "tools/windows/build.ps1",
                         "-OutputDirectory", str(app)], cwd=ROOT, check=True)
         subprocess.run([app / "runtime" / "HexingEngine.exe", "check"], cwd=app, check=True)
         collect_licenses(app / "第三方许可", PACKAGES)

@@ -5,8 +5,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 root = Path(SPECPATH)
 datas = [(str(root / "web"), "web")]
-for folder, pattern in [("examples", "*.nest"), ("qa/mixed_500", "trial_0[1-5].nest")]:
-    datas.extend((str(p), folder) for p in (root / folder).glob(pattern))
+for name in ("A4照片拼版.nest", "双L形相扣.nest", "实图原件-7件.nest"):
+    datas.append((str(root / "examples" / name), "examples"))
 datas += collect_data_files("reportlab")
 imports = collect_submodules("uvicorn")
 imports += ["ezdxf", "reportlab.pdfbase._fontdata", "websockets", "multipart",

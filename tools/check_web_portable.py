@@ -32,13 +32,19 @@ def solve(client, project, count):
     return canvas
 
 
-def exercise(client, port, large):
+def exercise(client, port, large, order=None):
     health = client.get("/api/v1/health").raise_for_status().json()
-    assert health["status"] == "ok" and health["project_count"] == 14, health
+    assert health["status"] == "ok" and health["project_count"] == 3, health
+    assert health["version"] == "0.6.1", health
     print("version:", health["version"], "demos:", health["project_count"], flush=True)
-    for path in (ROOT / "web").iterdir():
+    for path in (ROOT / "web").rglob("*"):
         if path.is_file():
-            assert client.get("/" + path.name).raise_for_status().content == path.read_bytes()
+            url = "/" + path.relative_to(ROOT / "web").as_posix()
+            response = client.get(url).raise_for_status()
+            assert response.content == path.read_bytes(), url
+            if path.suffix == ".js":
+                assert "javascript" in response.headers["content-type"], url
+                assert response.headers["cache-control"] == "no-store", url
     with connect(f"ws://127.0.0.1:{port}/api/v1/ws", proxy=None) as ws:
         assert json.loads(ws.recv(timeout=10))["kind"] == "hello"
         ws.send("ping")
@@ -48,10 +54,9 @@ def exercise(client, port, large):
     pid = client.post("/api/v1/projects", json=stock).raise_for_status().json()["id"]
     project = "/api/v1/projects/" + pid
     svg = ROOT / "examples" / "直角件.svg"
-    result = client.post(project + "/parts/import",
+    result = client.post(project + "/parts/import", data={"quantities": "2"},
                          files={"files": (svg.name, svg.read_bytes(), "image/svg+xml")})
-    uid = result.raise_for_status().json()["project"]["parts"][0]["uid"]
-    client.patch(project + "/parts/batch", json=dict(uids=[uid], qty=2)).raise_for_status()
+    assert result.raise_for_status().json()["added_qty"] == 2
     canvas = solve(client, project, 2)
     assert canvas["metrics"]["min_gap_mm"] == 2 and canvas["metrics"]["waste"] == 344
     formats = ("pdf", "svg", "dxf", "csv", "nest", "bundle")
@@ -69,13 +74,26 @@ def exercise(client, port, large):
             restored = client.get("/api/v1/projects/" + new_id + "/canvas").raise_for_status().json()
             assert restored["valid"] and len(restored["placements"]) == 2
     print("export hashes:", ", ".join(formats), "| .nest roundtrip: OK", flush=True)
-    if large:
-        items = client.get("/api/v1/projects").raise_for_status().json()["items"]
-        demo = next(p for p in items if p["name"] == "实图衍生-300件")
-        solve(client, "/api/v1/projects/" + demo["id"], 300)
+    batch = client.post("/api/v1/projects", json={**stock, "name": "清单验收"}).raise_for_status().json()
+    parts = "/api/v1/projects/" + batch["id"] + "/parts"
+    drawings = [("files", (n + ".svg", svg.read_bytes(), "image/svg+xml")) for n in "ABC"]
+    added = client.post(parts + "/import", data={"quantities": ["2", "5", "2"]},
+                        files=drawings).raise_for_status().json()
+    assert [p["qty"] for p in added["project"]["parts"]] == [2, 5, 2]
+    a, _, c = added["added_uids"]
+    edited = client.patch(parts + "/batch", json={"uids": [c, a], "quantities": {a: 4, c: 7}})
+    assert [p["qty"] for p in edited.raise_for_status().json()["parts"]] == [4, 5, 7]
+    print("drawing counts: 2/5/2 -> 4/5/7, untouched row preserved", flush=True)
+    if large or order:
+        path = order or ROOT / "examples" / "实图衍生-300件.nest"
+        imported = client.post("/api/v1/projects/import-nest",
+                               files={"file": (path.name, path.read_bytes())}).raise_for_status().json()
+        cv = solve(client, "/api/v1/projects/" + imported["id"], 300)
+        print("sheets:", len(cv["per_sheet"]), "density:", round(cv["metrics"]["density"], 6),
+              "usage:", round(cv["metrics"]["usage"], 6), flush=True)
 
 
-def verify(archive, large):
+def verify(archive, large, order=None):
     with tempfile.TemporaryDirectory(prefix="合形 便携验收 ") as temp:
         with ZipFile(archive) as z:
             assert z.testzip() is None and not any("/var/" in n for n in z.namelist())
@@ -103,7 +121,7 @@ def verify(archive, large):
                     time.sleep(0.25)
                 else:
                     raise RuntimeError("Workbench startup timed out")
-                exercise(client, port, large)
+                exercise(client, port, large, order)
         finally:
             if proc.poll() is None:
                 subprocess.run([*args, "--stop"], check=True, env=env, timeout=10)
@@ -122,6 +140,7 @@ def verify(archive, large):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--large", action="store_true", help="also solve the 300-part example")
+    parser.add_argument("--large", action="store_true", help="import and solve the 300-part example")
+    parser.add_argument("--order", type=Path, help="use a separate 300-part .nest instead")
     args = parser.parse_args()
-    verify(args.archive, args.large)
+    verify(args.archive, args.large, args.order)
